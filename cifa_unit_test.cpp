@@ -1,52 +1,74 @@
 ﻿#include "../Cifa.h"
+#include "../CifaBytecode.h"
 #include <filesystem>
 #include <cstdio>
-#include <print>
 #include <numeric>
 #include <format>
-#include "../CifaBytecode.h"
 #include "test_process.h"
 
-namespace cifa {
-// A test-only factory runs the same suite with either explicit resource.
-static memory::Resource test_resource = memory::default_resource();
-class TestBytecode : public CifaBytecode {
-public:
-    TestBytecode() : CifaBytecode(test_resource) {}
-};
-}
 using namespace cifa;
-using DirectCifa = Cifa;
 
-static double template_square(double x)
+static Object cifa_abs(ObjectVector& x)
 {
-    return x * x;
+    if (x.empty()) { return Object(); }
+    double x0 = x[0];
+    return std::abs(x0);
 }
 
-static double template_add(double a, double b)
+static Object host_square(ObjectVector& args)
 {
-    return a + b;
+    return args[0].toDouble() * args[0].toDouble();
 }
 
-static int template_trunc(double x)
+static Object host_add(ObjectVector& args)
 {
-    return int(x);
+    return args[0].toDouble() + args[1].toDouble();
 }
 
-static void template_set_flag(Object flag)
+static Object host_trunc(ObjectVector& args)
 {
-    (void)flag;
+    return static_cast<std::int64_t>(args[0].toDouble());
 }
 
-static double template_menu(double x, double y, Object choices, double count)
+static Object host_set_flag(ObjectVector&)
 {
-    return x + y + count + (choices.hasValue() ? 0.0 : 1.0);
+    return Object();
 }
 
-template <typename Backend>
-struct BackendTests
+static Object host_menu(ObjectVector& args)
 {
-#define Cifa Backend
+    return args[0].toDouble() + args[1].toDouble() + args[3].toDouble()
+        + (args[2].hasValue() ? 0.0 : 1.0);
+}
+
+struct CifaTests
+{
+#define Cifa cifa::Cifa
+bool scope_stack_stability_test()
+{
+    Cifa c;
+    auto noop = [](ObjectVector&) { return Object(1); };
+    for (const auto& name : { "conv", "M", "active", "pool" })
+    {
+        if (!c.register_function(name, noop)) { return false; }
+    }
+    for (const auto& name : { "full_scan", "X", "channel", "conv_c", "pool_type", "act" })
+    {
+        if (!c.register_parameter(name, 1)) { return false; }
+    }
+    const auto result = c.run_script(R"(
+        if (full_scan)
+        {
+            C1 = conv(X, M(3,3,channel,conv_c), {1,1}, {1,1}) + M(1,1,conv_c,1);
+            A1 = active(pool(C1,pool_type,{2,2}),act,{},{0.1});
+            C1 = conv(A1,M(3,3,conv_c,conv_c),{1,1},{1,1});
+            return A1;
+        }
+        return 0;
+    )");
+    return !c.has_error() && !c.has_runtime_error() && result.isNumber() && result.toInt() == 1;
+}
+
 bool local_array_store_test()
 {
     Cifa c;
@@ -68,22 +90,11 @@ bool method_receiver_error_order_test()
     {
         interpreter.set_output_error(false);
         int touches = 0;
-        if constexpr (std::same_as<Cifa, TestBytecode>)
-        {
-            interpreter.register_native_function("touch", [&touches](TestBytecode::NativeCallContext& context)
-                {
-                    ++touches;
-                    context.set_result(std::int64_t{0});
-                });
-        }
-        else
-        {
-            interpreter.register_function("touch", [&touches](ObjectVector&) -> Object
-                {
-                    ++touches;
-                    return 0;
-                });
-        }
+        interpreter.register_function("touch", [&touches](ObjectVector&) -> Object
+            {
+                ++touches;
+                return 0;
+            });
         const auto result = interpreter.run_script("value = 1; value.insert(touch(), touch());");
         return result.getSpecialType() == "Error" && interpreter.has_runtime_error() && touches == 0;
     };
@@ -94,11 +105,7 @@ bool method_receiver_error_order_test()
 bool register_function_test()
 {
     Cifa c1;
-    if constexpr (std::same_as<Cifa, TestBytecode>)
-        c1.register_native_function("sin", [](TestBytecode::NativeCallContext& context)
-            { context.set_result(std::sin(context.to_number(0))); });
-    else
-        c1.register_function("sin", [](ObjectVector& d) { return std::sin(d[0].toDouble()); });
+    c1.register_function("sin", [](ObjectVector& d) { return std::sin(d[0].toDouble()); });
 
     const auto o = c1.run_script(R"(
         double PI = 3.141592653589793238462643383279;
@@ -112,27 +119,28 @@ bool register_function_test()
         && std::fabs(o.ref<double>() - 1.0) <= std::numeric_limits<double>::epsilon();
 }
 
-bool register_function_template_test()
+bool register_cifa_abs_function_test()
 {
     Cifa c;
-    if constexpr (std::same_as<Cifa, TestBytecode>)
+    if (!c.register_function("abs", cifa_abs)) { return false; }
+
+    const auto negative = c.run_script("return abs(-3.5);");
+    if (!negative.isType<double>() || negative.toDouble() != 3.5 || c.has_error() || c.has_runtime_error())
     {
-        c.register_native_function("square", [](TestBytecode::NativeCallContext& context)
-            { const double value = context.to_number(0); context.set_result(value * value); });
-        c.register_native_function("add", [](TestBytecode::NativeCallContext& context)
-            { context.set_result(context.to_number(0) + context.to_number(1)); });
-        c.register_native_function("trunc", [](TestBytecode::NativeCallContext& context)
-            { context.set_result(static_cast<std::int64_t>(context.to_number(0))); });
-        c.register_native_function("set_flag", [](TestBytecode::NativeCallContext& context)
-            { (void)context.argument_count(); context.set_empty_result(); });
+        return false;
     }
-    else
-    {
-        c.register_function("square", template_square);
-        c.register_function("add", template_add);
-        c.register_function("trunc", template_trunc);
-        c.register_function("set_flag", template_set_flag);
-    }
+
+    const auto positive = c.run_script("return abs(2);");
+    return positive.isType<double>() && positive.toDouble() == 2.0 && !c.has_error() && !c.has_runtime_error();
+}
+
+bool register_function_pointer_test()
+{
+    Cifa c;
+    c.register_function("square", host_square);
+    c.register_function("add", host_add);
+    c.register_function("trunc", host_trunc);
+    c.register_function("set_flag", host_set_flag);
 
     const auto o = c.run_script(R"(
         set_flag(1);
@@ -148,10 +156,7 @@ bool registration_name_validation_test()
     int context = 0;
     const bool valid_function = [&]()
     {
-        if constexpr (std::same_as<Cifa, TestBytecode>)
-            return c.register_native_function("valid_function", [](TestBytecode::NativeCallContext& context)
-                { context.set_result(context.to_number(0)); });
-        else return c.register_function("valid_function", template_square);
+        return c.register_function("valid_function", host_square);
     }();
     if (!valid_function || !c.register_parameter("valid_parameter", 1)
         || !c.register_vector("valid_vector", std::vector<int>{1, 2})
@@ -162,11 +167,9 @@ bool registration_name_validation_test()
 
     Cifa invalid;
     invalid.set_output_error(false);
-    const bool template_registration_failed = [&]()
+    const bool function_registration_failed = [&]()
     {
-        if constexpr (std::same_as<Cifa, TestBytecode>)
-            return !invalid.register_native_function("1bad", [](TestBytecode::NativeCallContext&) {});
-        else return !invalid.register_function("1bad", template_square);
+        return !invalid.register_function("1bad", host_square);
     }()
         && invalid.has_runtime_error()
         && invalid.get_runtime_error().find("invalid registration name '1bad'") != std::string::npos;
@@ -179,7 +182,7 @@ bool registration_name_validation_test()
     return Cifa::is_valid_key("valid_key") && Cifa::is_valid_key("_value2")
         && !Cifa::is_valid_key("1bad") && !Cifa::is_valid_key("bad-key") && !Cifa::is_valid_key("return")
         && Cifa::revise_key("1bad-key") == "_bad_key" && Cifa::revise_key("return") == "return_"
-        && Cifa::revise_key("") == "_" && template_registration_failed && standard_registration_failed;
+        && Cifa::revise_key("") == "_" && function_registration_failed && standard_registration_failed;
 }
 
 bool exit_function_test()
@@ -219,20 +222,10 @@ bool runtime_error_abort_test()
         Cifa interpreter;
         interpreter.set_output_error(false);
         int calls = 0;
-        if constexpr (std::same_as<Cifa, TestBytecode>)
-        {
-            interpreter.register_native_function("touch", [&calls](TestBytecode::NativeCallContext& context) { ++calls; context.set_result(std::int64_t{0}); });
-            interpreter.register_native_function("missing_value", [](TestBytecode::NativeCallContext& context) { context.set_empty_result(); });
-            interpreter.register_native_function("convert", [&calls](TestBytecode::NativeCallContext& context)
-                { const auto value = context.to_number(0); if (!context.is_number(0)) return; ++calls; context.set_result(value); });
-        }
-        else
-        {
-            interpreter.register_function("touch", [&calls](ObjectVector&) -> Object { ++calls; return 0; });
-            interpreter.register_function("missing_value", [](ObjectVector&) -> Object { return Object(); });
-            interpreter.register_function("convert", [&calls, &interpreter](ObjectVector& arguments) -> Object
-                { const auto value = arguments[0].toDouble(); if (interpreter.has_runtime_error()) return Object(); ++calls; return value; });
-        }
+        interpreter.register_function("touch", [&calls](ObjectVector&) -> Object { ++calls; return 0; });
+        interpreter.register_function("missing_value", [](ObjectVector&) -> Object { return Object(); });
+        interpreter.register_function("convert", [&calls, &interpreter](ObjectVector& arguments) -> Object
+            { const auto value = arguments[0].toDouble(); if (interpreter.has_runtime_error()) return Object(); ++calls; return value; });
         auto result = interpreter.run_script("sum = 7; " + script + " touch();");
         if (result.getSpecialType() != "Error" || !interpreter.has_runtime_error() || calls != 0)
         {
@@ -296,10 +289,7 @@ bool typed_function_argument_error_test()
 {
     Cifa c;
     c.set_output_error(false);
-    if constexpr (std::same_as<Cifa, TestBytecode>)
-        c.register_native_function("menu", [](TestBytecode::NativeCallContext& context) { context.set_result(context.to_number(3)); });
-    else
-        c.register_function("menu", template_menu);
+    c.register_function("menu", host_menu);
     auto o = c.run_script("strs = {1, 2}; menu(85, 100, strs, strs);");
     return o.getSpecialType() == "Error"
         && c.get_runtime_error().find("variable 'strs'") != std::string::npos
@@ -308,35 +298,16 @@ bool typed_function_argument_error_test()
 
 bool object_vector_argument_error_test()
 {
-    if constexpr (std::same_as<Cifa, TestBytecode>)
+    const auto expect_conversion_error = [](const Cifa::func_type& menu, const std::string& target_type)
     {
-        const auto expect_conversion_error = [](bool string_conversion)
-            {
-                Cifa c;
-                c.set_output_error(false);
-                c.register_native_function("menu", [string_conversion](TestBytecode::NativeCallContext& context)
-                    {
-                        if (string_conversion) context.to_string(3);
-                        else context.to_number(3);
-                    });
-                const auto result = c.run_script("strs = {1, 2}; menu(85, 100, strs, strs);");
-                return result.getSpecialType() == "Error"
-                    && c.get_runtime_error().find("variable 'strs'") != std::string::npos;
-            };
-        return expect_conversion_error(false) && expect_conversion_error(true);
-    }
-    else
-    {
-    const auto expect_conversion_error = [](const typename Backend::func_type& menu, const std::string& target_type)
-        {
-            Cifa c;
-            c.set_output_error(false);
-            c.register_function("menu", menu);
-            auto result = c.run_script("strs = {1, 2}; menu(85, 100, strs, strs);");
-            return result.getSpecialType() == "Error"
-                && c.get_runtime_error().find("variable 'strs'") != std::string::npos
-                && c.get_runtime_error().find(target_type) != std::string::npos;
-        };
+        Cifa c;
+        c.set_output_error(false);
+        c.register_function("menu", menu);
+        auto result = c.run_script("strs = {1, 2}; menu(85, 100, strs, strs);");
+        return result.getSpecialType() == "Error"
+            && c.get_runtime_error().find("variable 'strs'") != std::string::npos
+            && c.get_runtime_error().find(target_type) != std::string::npos;
+    };
 
     return expect_conversion_error([](ObjectVector& args) -> Object
         {
@@ -355,7 +326,6 @@ bool object_vector_argument_error_test()
         {
             return Object(args[3].ref<ObjectMap>().size());
         }, typeid(ObjectMap).name());
-    }
 }
 
 bool builtin_math_function_test()
@@ -859,18 +829,11 @@ bool script_function_global_scope_test()
     Cifa c;
     c.set_output_error(false);
     int captured_value = 0;
-    if constexpr (std::same_as<Cifa, TestBytecode>)
-        c.register_native_function("capture", [&captured_value](TestBytecode::NativeCallContext& context)
-            {
-                captured_value = context.argument_count() == 0 ? 0 : static_cast<int>(context.to_integer(0));
-                context.set_empty_result();
-            });
-    else
-        c.register_function("capture", [&captured_value](ObjectVector& args) -> Object
-            {
-                captured_value = args.empty() ? 0 : args[0].toInt();
-                return Object();
-            });
+    c.register_function("capture", [&captured_value](ObjectVector& args) -> Object
+        {
+            captured_value = args.empty() ? 0 : args[0].toInt();
+            return Object();
+        });
     auto global_result = c.run_script(R"(
         b = 304;
         update_b() {
@@ -1321,15 +1284,7 @@ bool registered_type_binding_test()
     c.set_output_error(false);
     if (!c.register_type<RegisteredTestValue>("Box") || !c.register_type<std::int64_t>("Index")) { return false; }
     c.register_parameter("original", RegisteredTestValue{});
-    if constexpr (std::same_as<Cifa, TestBytecode>)
-        c.register_native_function("inspect_box", [](TestBytecode::NativeCallContext& context)
-            {
-                const auto* value = context.resource<RegisteredTestValue>(0);
-                if (!value) { context.report_error("inspect_box requires Box"); return; }
-                context.set_result(static_cast<std::int64_t>(value->number));
-            });
-    else
-        c.register_function("inspect_box", [](ObjectVector& args) { return Object(args[0].to<RegisteredTestValue>().number); });
+    c.register_function("inspect_box", [](ObjectVector& args) { return Object(args[0].to<RegisteredTestValue>().number); });
     const auto result = c.run_script(R"(
         Box copy = original;
         auto inferred = original;
@@ -1375,10 +1330,7 @@ bool int64_storage_test()
 {
     Cifa c;
     c.register_parameter("wide", std::int64_t{9007199254740993LL});
-    if constexpr (std::same_as<Cifa, TestBytecode>)
-        c.register_native_function("identity64", [](TestBytecode::NativeCallContext& context) { context.set_result(context.to_integer(0)); });
-    else
-        c.register_function("identity64", +[](std::int64_t value) { return value; });
+    c.register_function("identity64", [](ObjectVector& args) -> Object { return args[0]; });
     auto result = c.run_script(R"(
         auto exact = 9007199254740993;
         int largest = 9223372036854775807;
@@ -1401,16 +1353,16 @@ bool int64_storage_test()
 bool custom_operator_dispatch_test()
 {
     using CallbackList = std::vector<std::function<Object(const Object&, const Object&)>>;
-    const std::pair<const char*, CallbackList DirectCifa::*> operations[] = {
-        {"+", &DirectCifa::user_add}, {"-", &DirectCifa::user_sub}, {"*", &DirectCifa::user_mul}, {"/", &DirectCifa::user_div},
-        {"%", &DirectCifa::user_mod}, {"&", &DirectCifa::user_bit_and}, {"|", &DirectCifa::user_bit_or}, {"^", &DirectCifa::user_bit_xor},
-        {"<<", &DirectCifa::user_shift_left}, {">>", &DirectCifa::user_shift_right}, {"==", &DirectCifa::user_equal},
-        {"!=", &DirectCifa::user_not_equal}, {"<", &DirectCifa::user_less}, {">", &DirectCifa::user_more},
-        {"<=", &DirectCifa::user_less_equal}, {">=", &DirectCifa::user_more_equal}
+    const std::pair<const char*, CallbackList Cifa::*> operations[] = {
+        {"+", &Cifa::user_add}, {"-", &Cifa::user_sub}, {"*", &Cifa::user_mul}, {"/", &Cifa::user_div},
+        {"%", &Cifa::user_mod}, {"&", &Cifa::user_bit_and}, {"|", &Cifa::user_bit_or}, {"^", &Cifa::user_bit_xor},
+        {"<<", &Cifa::user_shift_left}, {">>", &Cifa::user_shift_right}, {"==", &Cifa::user_equal},
+        {"!=", &Cifa::user_not_equal}, {"<", &Cifa::user_less}, {">", &Cifa::user_more},
+        {"<=", &Cifa::user_less_equal}, {">=", &Cifa::user_more_equal}
     };
     for (const auto& [symbol, callbacks] : operations)
     {
-        DirectCifa c;
+        Cifa c;
         c.set_output_error(false);
         c.register_parameter("host", RegisteredTestValue{});
         int calls = 0;
@@ -1492,32 +1444,7 @@ bool c_string_library_test()
 {
     Cifa c1;
 
-    if constexpr (std::same_as<Cifa, TestBytecode>)
-    {
-        c1.register_native_function("strlen", [](TestBytecode::NativeCallContext& context)
-            {
-                context.set_result(context.argument_count() == 0 || !context.is_string(0)
-                    ? std::int64_t{0} : static_cast<std::int64_t>(context.to_string(0).size()));
-            });
-        c1.register_native_function("strcmp", [](TestBytecode::NativeCallContext& context)
-            {
-                if (context.argument_count() < 2) { context.set_result(std::int64_t{0}); return; }
-                const int comparison = context.to_string(0).compare(context.to_string(1));
-                context.set_result(static_cast<std::int64_t>((comparison > 0) - (comparison < 0)));
-            });
-        c1.register_native_function("strcat", [](TestBytecode::NativeCallContext& context)
-            {
-                context.set_result(context.argument_count() < 2
-                    ? std::string{} : context.to_string(0) + context.to_string(1));
-            });
-        c1.register_native_function("strcpy", [](TestBytecode::NativeCallContext& context)
-            {
-                context.set_result(context.argument_count() < 2 ? std::string{} : context.to_string(1));
-            });
-    }
-    else
-    {
-        c1.register_function("strlen", [](ObjectVector& d) -> Object
+    c1.register_function("strlen", [](ObjectVector& d) -> Object
             {
                 if (d.empty() || !d[0].isType<std::string>())
                 {
@@ -1542,7 +1469,7 @@ bool c_string_library_test()
                 }
                 return d[0].toString() + d[1].toString();
             });
-        c1.register_function("strcpy", [](ObjectVector& d) -> Object
+    c1.register_function("strcpy", [](ObjectVector& d) -> Object
             {
                 if (d.size() < 2)
                 {
@@ -1550,7 +1477,6 @@ bool c_string_library_test()
                 }
                 return d[1];
             });
-    }
 
     std::string script_code = R"(
         string s1 = "Cifa";
@@ -1635,30 +1561,14 @@ bool nested_error_preservation_test()
 {
     Cifa c;
     c.set_output_error(false);
-    if constexpr (std::same_as<Cifa, TestBytecode>)
-    {
-        c.register_native_function("run_first", [&c](TestBytecode::NativeCallContext& context)
-            {
-                c.run_script("first_missing_function();");
-                context.set_empty_result();
-            });
-        c.register_native_function("run_second", [&c](TestBytecode::NativeCallContext& context)
-            {
-                c.run_script("second_missing_function();");
-                context.set_empty_result();
-            });
-    }
-    else
-    {
-        c.register_function("run_first", [&c](ObjectVector&) -> Object
+    c.register_function("run_first", [&c](ObjectVector&) -> Object
             {
                 return c.run_script("first_missing_function();");
             });
-        c.register_function("run_second", [&c](ObjectVector&) -> Object
+    c.register_function("run_second", [&c](ObjectVector&) -> Object
             {
                 return c.run_script("second_missing_function();");
             });
-    }
     c.run_script("run_first(); run_second();");
     const std::string errors = c.get_errors_str();
     return c.get_errors().size() == 2
@@ -2814,20 +2724,20 @@ bool include_test()
     struct IncludeCase
     {
         const char* name;
-        bool (BackendTests::*test)();
+        bool (CifaTests::*test)();
     };
     const IncludeCase cases[] = {
-        { "file cases", &BackendTests::include_file_cases_test },
-        { "missing file", &BackendTests::include_missing_file_test },
-        { "with parameters", &BackendTests::include_with_parameters_test },
-        { "run_script include dir", &BackendTests::include_run_script_include_dir_test },
-        { "run_script default dir", &BackendTests::include_run_script_default_dir_test },
-        { "run_script include dir multi", &BackendTests::include_run_script_include_dir_multi_test },
-        { "run_script include dir with parameters", &BackendTests::include_run_script_include_dir_with_params_test },
-        { "multiple search directories", &BackendTests::include_multi_search_dirs_test },
-        { "absolute path", &BackendTests::include_absolute_path_test },
-        { "error location in included file", &BackendTests::include_error_location_in_included_file_test },
-        { "error location after include", &BackendTests::include_error_location_after_include_test },
+        { "file cases", &CifaTests::include_file_cases_test },
+        { "missing file", &CifaTests::include_missing_file_test },
+        { "with parameters", &CifaTests::include_with_parameters_test },
+        { "run_script include dir", &CifaTests::include_run_script_include_dir_test },
+        { "run_script default dir", &CifaTests::include_run_script_default_dir_test },
+        { "run_script include dir multi", &CifaTests::include_run_script_include_dir_multi_test },
+        { "run_script include dir with parameters", &CifaTests::include_run_script_include_dir_with_params_test },
+        { "multiple search directories", &CifaTests::include_multi_search_dirs_test },
+        { "absolute path", &CifaTests::include_absolute_path_test },
+        { "error location in included file", &CifaTests::include_error_location_in_included_file_test },
+        { "error location after include", &CifaTests::include_error_location_after_include_test },
     };
 
     bool ok = true;
@@ -2844,9 +2754,6 @@ bool include_test()
 
 #undef Cifa
 };
-
-using DirectTests = BackendTests<DirectCifa>;
-using BytecodeTests = BackendTests<TestBytecode>;
 
 bool direct_source_map_test()
 {
@@ -3002,25 +2909,200 @@ bool diagnostic_position_test()
     return true;
 }
 
+bool bytecode_runtime_error_parity_test()
+{
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"return size(42);", "function 'size' requires a string, array, or map"},
+        {"return 1 / 0;", "division by zero"},
+        {"empty() {} return abs(empty());", "has no return value"},
+        {"value = 1; value.clear();", "clear"},
+        {"values = {1}; values.keys();", "keys"}
+    };
+
+    for (const auto& [script, expected] : cases)
+    {
+        Cifa ast;
+        CifaBytecode bytecode;
+        ast.set_output_error(false);
+        bytecode.set_output_error(false);
+        const auto ast_result = ast.run_script(script);
+        const auto bytecode_result = bytecode.run_script(script);
+        if (ast.has_error() || bytecode.has_error()
+            || ast_result.getSpecialType() != "Error"
+            || bytecode_result.getSpecialType() != "Error"
+            || !ast.has_runtime_error() || !bytecode.has_runtime_error()
+            || ast.get_runtime_error().find(expected) == std::string::npos
+            || bytecode.get_runtime_error().find(expected) == std::string::npos)
+        {
+            std::println(stderr, "Bytecode runtime parity failed for: {}\nAST: {}{}\nBytecode: {}{}",
+                script, ast.get_errors_str(), ast.get_runtime_error(),
+                bytecode.get_errors_str(), bytecode.get_runtime_error());
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool bytecode_values_equal(const Object& left, const Object& right)
+{
+    if (left.getSpecialType() != right.getSpecialType()) return false;
+    if (!left.hasValue() || !right.hasValue()) return left.hasValue() == right.hasValue();
+    if (left.isNumber() && right.isNumber()) return left.toDouble() == right.toDouble();
+    if (left.isType<bool>() && right.isType<bool>()) return left.toBool() == right.toBool();
+    if (left.isType<std::string>() && right.isType<std::string>()) return left.toString() == right.toString();
+    if (left.isType<ObjectVector>() && right.isType<ObjectVector>())
+    {
+        const auto& left_values = left.ref<ObjectVector>();
+        const auto& right_values = right.ref<ObjectVector>();
+        if (left_values.size() != right_values.size()) return false;
+        for (std::size_t index = 0; index < left_values.size(); ++index)
+            if (!bytecode_values_equal(left_values[index], right_values[index])) return false;
+        return true;
+    }
+    if (left.isType<ObjectMap>() && right.isType<ObjectMap>())
+    {
+        const auto& left_values = left.ref<ObjectMap>();
+        const auto& right_values = right.ref<ObjectMap>();
+        if (left_values.size() != right_values.size()) return false;
+        auto left_item = left_values.begin();
+        auto right_item = right_values.begin();
+        for (; left_item != left_values.end(); ++left_item, ++right_item)
+            if (left_item->first != right_item->first || !bytecode_values_equal(left_item->second, right_item->second)) return false;
+        return true;
+    }
+    return left.getType() == right.getType();
+}
+
+static std::string bytecode_value_summary(const Object& value)
+{
+    if (!value.hasValue()) return "<empty>";
+    if (value.isInteger()) return std::format("int:{}", value.toInt64());
+    if (value.isType<double>()) return std::format("double:{}", value.toDouble());
+    if (value.isType<bool>()) return std::format("bool:{}", value.toBool());
+    if (value.isType<std::string>()) return std::format("string:{}", value.toString());
+    if (value.getSpecialType() == "NoValue") return "NoValue";
+    if (value.isType<ObjectVector>()) return std::format("array(size={})", value.ref<ObjectVector>().size());
+    if (value.isType<ObjectMap>()) return std::format("map(size={})", value.ref<ObjectMap>().size());
+    return value.getType().name();
+}
+
+bool bytecode_result_parity_test()
+{
+    const std::vector<std::string> scripts = {
+        "return 1 + 2 * 3;",
+        "int total = 0; for (int i = 1; i <= 5; i++) total += i; return total;",
+        "values = {1, 2}; values.push_back(3); values[0] = 7; return values;",
+        "values = {1, 2, 3}; values.erase(1); return values;",
+        "items = {}; items[\"alpha\"] = 1; items[\"beta\"] = 2; return items;",
+        "text = \"cifa\"; return text + \" bytecode\";",
+        "return max(3, 8) + min(4, 2);",
+        "double_value(value) { return value * 2; } return double_value(3.5);",
+        "empty() {} return type(empty());"
+    };
+
+    for (const auto& script : scripts)
+    {
+        Cifa ast;
+        CifaBytecode bytecode;
+        ast.set_output_error(false);
+        bytecode.set_output_error(false);
+        const Object ast_result = ast.run_script(script);
+        const Object bytecode_result = bytecode.run_script(script);
+        if (ast.has_error() || bytecode.has_error() || ast.has_runtime_error() || bytecode.has_runtime_error()
+            || !bytecode_values_equal(ast_result, bytecode_result))
+        {
+            std::println(stderr, "Bytecode result parity failed for: {}\nAST: {} errors={}{}\nBytecode: {} errors={}{}",
+                script, bytecode_value_summary(ast_result), ast.get_errors_str(), ast.get_runtime_error(),
+                bytecode_value_summary(bytecode_result), bytecode.get_errors_str(), bytecode.get_runtime_error());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool bytecode_state_parity_test()
+{
+    Cifa ast;
+    CifaBytecode bytecode;
+    ast.set_output_error(false);
+    bytecode.set_output_error(false);
+    ast.register_parameter("value", 10);
+    bytecode.register_parameter("value", 10);
+    const auto ast_first = ast.run_script("value += 5; return value;");
+    const auto bytecode_first = bytecode.run_script("value += 5; return value;");
+    const auto ast_second = ast.run_script("value *= 2; return value;");
+    const auto bytecode_second = bytecode.run_script("value *= 2; return value;");
+    return !ast.has_error() && !bytecode.has_error()
+        && !ast.has_runtime_error() && !bytecode.has_runtime_error()
+        && bytecode_values_equal(ast_first, bytecode_first)
+        && bytecode_values_equal(ast_second, bytecode_second)
+        && ast_second.toInt64() == 30 && bytecode_second.toInt64() == 30;
+}
+
+bool bytecode_host_boundary_parity_test()
+{
+    const auto run = [](Cifa& interpreter)
+    {
+        interpreter.set_output_error(false);
+        interpreter.register_parameter("seed", 4.0);
+        interpreter.register_function("square", host_square);
+        const auto result = interpreter.run_script(
+            "shared = seed; run_string(\"shared += 1; return shared;\"); return square(shared);");
+        if (interpreter.has_error() || interpreter.has_runtime_error() || !result.isNumber()) return result;
+        return result;
+    };
+
+    Cifa ast;
+    CifaBytecode bytecode;
+    const auto ast_result = run(ast);
+    const auto bytecode_result = run(bytecode);
+    if (!bytecode_values_equal(ast_result, bytecode_result)
+        || !ast_result.isNumber() || ast_result.toDouble() != 25.0
+        || ast.has_error() || bytecode.has_error()
+        || ast.has_runtime_error() || bytecode.has_runtime_error())
+    {
+        std::println(stderr, "Bytecode host boundary parity failed: AST={} Bytecode={} AST errors={}{} Bytecode errors={}{}",
+            bytecode_value_summary(ast_result), bytecode_value_summary(bytecode_result),
+            ast.get_errors_str(), ast.get_runtime_error(), bytecode.get_errors_str(), bytecode.get_runtime_error());
+        return false;
+    }
+
+    const auto run_exit = [](Cifa& interpreter)
+    {
+        interpreter.set_output_error(false);
+        interpreter.run_script("value = 1; exit(); value = 2;");
+        if (interpreter.has_error() || interpreter.has_runtime_error())
+        {
+            std::println(stderr, "Exit setup failed: errors={}{} exit={}",
+                interpreter.get_errors_str(), interpreter.get_runtime_error(), interpreter.is_exit_requested());
+            return false;
+        }
+        const auto result = interpreter.run_script("return value;");
+        const bool ok = !interpreter.has_error() && !interpreter.has_runtime_error()
+            && result.isNumber() && result.toInt() == 1;
+        if (!ok)
+            std::println(stderr, "Exit follow-up failed: result={} errors={}{} exit={}",
+                bytecode_value_summary(result), interpreter.get_errors_str(), interpreter.get_runtime_error(), interpreter.is_exit_requested());
+        return ok;
+    };
+    Cifa ast_exit;
+    CifaBytecode bytecode_exit;
+    const bool ast_exit_ok = run_exit(ast_exit);
+    const bool bytecode_exit_ok = run_exit(bytecode_exit);
+    return ast_exit_ok && bytecode_exit_ok;
+}
+
 int main(int argc, char** argv)
 {
     configure_test_process();
-    if (argc > 1 && std::string(argv[1]) == "--pool")
-        cifa::test_resource = std::make_shared<std::pmr::unsynchronized_pool_resource>();
-    struct ExplicitPmrResources {
-        std::pmr::memory_resource* previous = std::pmr::set_default_resource(std::pmr::null_memory_resource());
-        ~ExplicitPmrResources() { std::pmr::set_default_resource(previous); }
-    } explicit_pmr_resources;
     if (argc > 1 && std::string(argv[1]) == "--error-checks")
     {
-        DirectTests direct;
+        CifaTests direct;
         return direct.object_conversion_fallback_test() && direct.runtime_error_abort_test()
             && direct.object_vector_argument_error_test() && direct.script_function_return_check_test() ? 0 : 1;
     }
-
     int total = 0, ok = 0;
-    DirectTests direct;
-    BytecodeTests bytecode;
+    CifaTests direct;
     auto run_direct_test = [&total, &ok](std::string name, bool (*test)())
     {
         total++;
@@ -3035,133 +3117,90 @@ int main(int argc, char** argv)
         }
     };
 
-    auto run_common_test = [&total, &ok, &direct, &bytecode](std::string name, auto direct_test, auto bytecode_test)
+    auto run_test = [&total, &ok](std::string name, auto& test_object, auto test)
     {
         total++;
-        const bool direct_passed = (direct.*direct_test)();
-        const bool bytecode_passed = (bytecode.*bytecode_test)();
-        if (direct_passed && bytecode_passed)
-        {
-            ok++;
-            std::println("[PASS] {}. {} success", total, name);
-        }
-        else
-        {
-            std::println(stderr, "  backend results: Cifa={}, TestBytecode={}", direct_passed, bytecode_passed);
-            std::println("[FAIL] {}. {} failed", total, name);
-        }
-    };
-    auto run_runtime_error_parity_test = [&total, &ok](std::string name, const std::string& script, const std::string& expected)
-    {
-        total++;
-        Cifa direct_backend;
-        TestBytecode bytecode_backend;
-        direct_backend.set_output_error(false);
-        bytecode_backend.set_output_error(false);
-        const auto direct_result = direct_backend.run_script(script);
-        const auto bytecode_result = bytecode_backend.run_script(script);
-        const bool failed = direct_result.getSpecialType() == "Error" && bytecode_result.getSpecialType() == "Error"
-            && direct_backend.has_runtime_error() && bytecode_backend.has_runtime_error()
-            && direct_backend.get_runtime_error().find(expected) != std::string::npos
-            && bytecode_backend.get_runtime_error().find(expected) != std::string::npos;
-        const auto direct_recovery = direct_backend.run_script("return 42;");
-        const auto bytecode_recovery = bytecode_backend.run_script("return 42;");
-        const bool recovered = !direct_backend.has_runtime_error() && !bytecode_backend.has_runtime_error()
-            && direct_recovery.isNumber() && bytecode_recovery.isNumber()
-            && direct_recovery.toInt() == 42 && bytecode_recovery.toInt() == 42;
-        if (failed && recovered)
+        if ((test_object.*test)())
         {
             ok++;
             std::println("[PASS] {}. {} success", total, name);
         }
         else std::println("[FAIL] {}. {} failed", total, name);
     };
-    auto run_backend_test = [&total, &ok](std::string name, auto& backend, auto test)
-    {
-        total++;
-        if ((backend.*test)())
-        {
-            ok++;
-            std::println("[PASS] {}. {} success", total, name);
-        }
-        else std::println("[FAIL] {}. {} failed", total, name);
-    };
-    #define RUN_COMMON(name) run_common_test(#name, &DirectTests::name, &BytecodeTests::name)
-    #define RUN_CIFA(name) run_backend_test("cifa_" #name, direct, &DirectTests::name)
-
-    std::println("[Common tests]");
-    RUN_COMMON(exit_function_test);
-    RUN_COMMON(builtin_math_function_test);
-    RUN_COMMON(builtin_type_function_test);
-    RUN_COMMON(range_for_test);
-    RUN_COMMON(goto_test);
-    RUN_COMMON(loop_math_test);
-    RUN_COMMON(loop_control_test);
-    RUN_COMMON(control_state_test);
-    RUN_COMMON(ternary_operator_test);
-    RUN_COMMON(logical_short_circuit_test);
-    RUN_COMMON(numeric_literal_radix_test);
-    RUN_COMMON(switch_case_test);
-    RUN_COMMON(recursion_test);
-    RUN_COMMON(script_void_function_test);
-    RUN_COMMON(script_function_return_check_test);
-    RUN_COMMON(script_function_argument_count_test);
-    RUN_COMMON(string_operation_test);
-    RUN_COMMON(string_compare_test);
-    RUN_COMMON(bitwise_operator_test);
-    RUN_COMMON(scope_shadowing_test);
-    RUN_COMMON(complex_math_priority_test);
-    RUN_COMMON(same_precedence_left_assoc_test);
-    RUN_COMMON(unary_minus_test);
-    RUN_COMMON(array_access_test);
-    RUN_COMMON(array_literal_assignment_test);
-    RUN_COMMON(size_of_array_test);
-    RUN_COMMON(register_vector_test);
-    RUN_COMMON(register_map_test);
-    RUN_COMMON(type_promotion_test);
-    RUN_COMMON(typed_numeric_storage_test);
-    RUN_COMMON(auto_type_inference_test);
-    RUN_COMMON(c_style_cast_test);
-    RUN_COMMON(integer_arithmetic_test);
-    RUN_COMMON(typed_function_conversion_test);
-    RUN_COMMON(typed_array_and_struct_test);
-    RUN_COMMON(typed_conversion_error_test);
-    RUN_COMMON(empty_statement_test);
-    RUN_COMMON(else_if_chain_test);
-    RUN_COMMON(multi_dimensional_array_test);
-    RUN_COMMON(compound_assignment_test);
-    RUN_COMMON(runtime_error_stack_test);
-    RUN_COMMON(uninitialized_variable_runtime_test);
-    RUN_COMMON(nested_execution_state_test);
-    RUN_COMMON(nested_static_error_source_test);
-    RUN_COMMON(mixed_array_literal_test);
-    RUN_COMMON(string_key_map_test);
-    RUN_COMMON(static_syntax_error_test);
-    RUN_COMMON(loop_and_recursion_execution_test);
-    RUN_COMMON(array_methods_test);
-    RUN_COMMON(array_function_value_semantics_test);
-    RUN_COMMON(map_methods_test);
-    RUN_COMMON(non_block_branch_declaration_test);
-    RUN_COMMON(sprintf_format_test);
-    RUN_COMMON(struct_test);
-    RUN_COMMON(include_test);
-    #undef RUN_COMMON
-
-    std::println("[Runtime error parity]");
-    run_runtime_error_parity_test("division by zero", "return 1 / 0;", "integer division by zero");
-    run_runtime_error_parity_test("uninitialized variable", "int value; return value + 1;", "has not been initialized");
+    #define RUN_CIFA(name) run_test(#name, direct, &CifaTests::name)
 
     std::println("[Cifa tests]");
     run_direct_test("diagnostic_position_test", diagnostic_position_test);
     run_direct_test("direct_source_map_test", direct_source_map_test);
     run_direct_test("nested_ast_function_lookup_test", nested_ast_function_lookup_test);
+    run_test("scope_stack_stability_test", direct, &CifaTests::scope_stack_stability_test);
     run_direct_test("global_definition_scope_test", global_definition_scope_test);
     run_direct_test("nested_script_global_scope_test", nested_script_global_scope_test);
     run_direct_test("nested_runtime_reporter_test", nested_runtime_reporter_test);
-    run_direct_test("object_conversion_fallback_test", +[]() { DirectTests direct; return direct.object_conversion_fallback_test(); });
-    run_direct_test("custom_operator_dispatch_test", +[]() { DirectTests direct; return direct.custom_operator_dispatch_test(); });
+    run_direct_test("object_conversion_fallback_test", +[]() { CifaTests direct; return direct.object_conversion_fallback_test(); });
+    run_direct_test("custom_operator_dispatch_test", +[]() { CifaTests direct; return direct.custom_operator_dispatch_test(); });
+    run_direct_test("bytecode_runtime_error_parity_test", bytecode_runtime_error_parity_test);
+    run_direct_test("bytecode_result_parity_test", bytecode_result_parity_test);
+    run_direct_test("bytecode_state_parity_test", bytecode_state_parity_test);
+    run_direct_test("bytecode_host_boundary_parity_test", bytecode_host_boundary_parity_test);
+    RUN_CIFA(exit_function_test);
+    RUN_CIFA(builtin_math_function_test);
+    RUN_CIFA(builtin_type_function_test);
+    RUN_CIFA(range_for_test);
+    RUN_CIFA(goto_test);
+    RUN_CIFA(loop_math_test);
+    RUN_CIFA(loop_control_test);
+    RUN_CIFA(control_state_test);
+    RUN_CIFA(ternary_operator_test);
+    RUN_CIFA(logical_short_circuit_test);
+    RUN_CIFA(numeric_literal_radix_test);
+    RUN_CIFA(switch_case_test);
+    RUN_CIFA(recursion_test);
+    RUN_CIFA(script_void_function_test);
+    RUN_CIFA(script_function_return_check_test);
+    RUN_CIFA(script_function_argument_count_test);
+    RUN_CIFA(string_operation_test);
+    RUN_CIFA(string_compare_test);
+    RUN_CIFA(bitwise_operator_test);
+    RUN_CIFA(scope_shadowing_test);
+    RUN_CIFA(complex_math_priority_test);
+    RUN_CIFA(same_precedence_left_assoc_test);
+    RUN_CIFA(unary_minus_test);
+    RUN_CIFA(array_access_test);
+    RUN_CIFA(array_literal_assignment_test);
+    RUN_CIFA(size_of_array_test);
+    RUN_CIFA(register_vector_test);
+    RUN_CIFA(register_map_test);
+    RUN_CIFA(type_promotion_test);
+    RUN_CIFA(typed_numeric_storage_test);
+    RUN_CIFA(auto_type_inference_test);
+    RUN_CIFA(c_style_cast_test);
+    RUN_CIFA(integer_arithmetic_test);
+    RUN_CIFA(typed_function_conversion_test);
+    RUN_CIFA(typed_array_and_struct_test);
+    RUN_CIFA(typed_conversion_error_test);
+    RUN_CIFA(empty_statement_test);
+    RUN_CIFA(else_if_chain_test);
+    RUN_CIFA(multi_dimensional_array_test);
+    RUN_CIFA(compound_assignment_test);
+    RUN_CIFA(runtime_error_stack_test);
+    RUN_CIFA(uninitialized_variable_runtime_test);
+    RUN_CIFA(nested_execution_state_test);
+    RUN_CIFA(nested_static_error_source_test);
+    RUN_CIFA(mixed_array_literal_test);
+    RUN_CIFA(string_key_map_test);
+    RUN_CIFA(static_syntax_error_test);
+    RUN_CIFA(loop_and_recursion_execution_test);
+    RUN_CIFA(array_methods_test);
+    RUN_CIFA(array_function_value_semantics_test);
+    RUN_CIFA(map_methods_test);
+    RUN_CIFA(non_block_branch_declaration_test);
+    RUN_CIFA(sprintf_format_test);
+    RUN_CIFA(struct_test);
+    RUN_CIFA(include_test);
     RUN_CIFA(register_function_test);
-    RUN_CIFA(register_function_template_test);
+    RUN_CIFA(register_cifa_abs_function_test);
+    RUN_CIFA(register_function_pointer_test);
     RUN_CIFA(registration_name_validation_test);
     RUN_CIFA(typed_function_argument_error_test);
     RUN_CIFA(object_vector_argument_error_test);

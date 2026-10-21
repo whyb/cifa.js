@@ -138,9 +138,9 @@ std::vector<JsErrorMessage> convertErrors(const T& src) {
     return dst;
 }
 
-static void appendTranslationError(const CifaBytecode& cifa, std::vector<JsErrorMessage>& errors) {
+static void appendTranslationError(const CifaBytecode& cifa, std::vector<JsErrorMessage>& errors, const std::string& filename = "<bytecode>") {
     if (errors.empty() && !cifa.get_translation_error().empty()) {
-        errors.push_back({"<bytecode>", 0, 0, cifa.get_translation_error(), ""});
+        errors.push_back({filename, 0, 0, cifa.get_translation_error(), ""});
     }
 }
 
@@ -153,7 +153,7 @@ static double elapsedMs(Clock::time_point start) {
 }
 
 // 编译失败时组装错误结果（execute / executeWithFiles 共用）
-static ExecuteResult makeCompileErrorResult(CifaBytecode& cifa, StdoutCapture& capture, double compileMs) {
+static ExecuteResult makeCompileErrorResult(CifaBytecode& cifa, StdoutCapture& capture, double compileMs, const std::string& filename = "<bytecode>") {
     ExecuteResult result;
     result.success = false;
     result.compileMs = compileMs;
@@ -162,7 +162,7 @@ static ExecuteResult makeCompileErrorResult(CifaBytecode& cifa, StdoutCapture& c
     result.output = capture.finish();
     logToConsole(result.output);
     result.errors = convertErrors(cifa.get_errors());
-    appendTranslationError(cifa, result.errors);
+    appendTranslationError(cifa, result.errors, filename);
     return result;
 }
 
@@ -186,12 +186,14 @@ static ExecuteResult finishRun(CifaBytecode& cifa, StdoutCapture& capture, doubl
 
     // 新版引擎遇到运行时错误会设置状态并请求退出，返回值不一定再是 Error 对象；
     // has_error() 同时会包含运行时错误，因此必须先检查运行时状态，避免丢失错误文本。
-    if (cifa.has_runtime_error() || obj.getSpecialType() == "Error") {
+    const bool hostRuntimeError = cifa.Cifa::has_runtime_error();
+    if (cifa.has_runtime_error() || hostRuntimeError || obj.getSpecialType() == "Error") {
         auto runtimeErrors = convertErrors(cifa.get_errors());
         if (!runtimeErrors.empty()) {
             result.errors = runtimeErrors;
         }
         std::string runtimeErr = cifa.get_runtime_error();
+        if (runtimeErr.empty() && hostRuntimeError) runtimeErr = cifa.Cifa::get_runtime_error();
         if (runtimeErr.empty() && !runtimeErrors.empty()) {
             runtimeErr = runtimeErrors.front().message;
         }
@@ -392,7 +394,7 @@ ExecuteResult executeWithFiles(const std::string& code, const std::string& filen
     const bool compiled = cifa.compile_file("/workspace/" + filename);
     const double compileMs = elapsedMs(compileStart);
     if (!compiled) {
-        return makeCompileErrorResult(cifa, capture, compileMs);
+        return makeCompileErrorResult(cifa, capture, compileMs, "workspace/" + filename);
     }
     return finishRun(cifa, capture, compileMs, false);
 }
@@ -411,7 +413,7 @@ ExecuteResult executeWithFilesWithProfile(const std::string& code, const std::st
     const auto compileStart = Clock::now();
     const bool compiled = cifa.compile_file("/workspace/" + filename);
     const double compileMs = elapsedMs(compileStart);
-    if (!compiled) return makeCompileErrorResult(cifa, capture, compileMs);
+    if (!compiled) return makeCompileErrorResult(cifa, capture, compileMs, "workspace/" + filename);
     return finishRun(cifa, capture, compileMs, true);
 }
 
@@ -431,7 +433,7 @@ std::vector<JsErrorMessage> lintWithFiles(const std::string& code, const std::st
     cifa.compile_file("/workspace/" + filename);
 
     auto errors = convertErrors(cifa.get_errors());
-    appendTranslationError(cifa, errors);
+    appendTranslationError(cifa, errors, "workspace/" + filename);
     return errors;
 }
 

@@ -6,7 +6,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
-#include <print>
+#include <optional>
 #include <sstream>
 
 namespace cifa
@@ -593,8 +593,12 @@ Cifa::Cifa()
             return x[0].to<double>();
         });
 
-#define REGISTER_MATH1(func) register_function(#func, static_cast<double (*)(double)>(&std::func))
-#define REGISTER_MATH2(func) register_function(#func, static_cast<double (*)(double, double)>(&std::func))
+#define REGISTER_MATH1(func) register_function(#func, [this](ObjectVector& args) -> Object { \
+        if (args.size() != 1) { set_runtime_error("function '" #func "' expects 1 arguments, got " + std::to_string(args.size())); return Object(); } \
+        return std::func(args[0].toDouble()); })
+#define REGISTER_MATH2(func) register_function(#func, [this](ObjectVector& args) -> Object { \
+        if (args.size() != 2) { set_runtime_error("function '" #func "' expects 2 arguments, got " + std::to_string(args.size())); return Object(); } \
+        return std::func(args[0].toDouble(), args[1].toDouble()); })
     REGISTER_MATH1(sqrt);
     REGISTER_MATH1(cbrt);
     REGISTER_MATH1(round);
@@ -631,7 +635,6 @@ Cifa::Cifa()
     REGISTER_MATH2(fmin);
 #undef REGISTER_MATH2
 #undef REGISTER_MATH1
-    builtin_function_generations = function_generations;
 }
 
 const std::unordered_set<std::string>& Cifa::keyword_tokens()
@@ -1169,8 +1172,13 @@ Object Cifa::eval_scoped(CalUnit& c, ScopeStack& scopes)
                     auto& target = get_parameter_for_assign(c.v[0], scopes, c.v[0].with_type);
                     return assign_object_value(target, Object(std::vector<Object>{ }), c.v[0], &c);
                 }
+                Object value = eval_scoped(c.v[1], scopes);
+                if (has_runtime_error())
+                {
+                    return value;
+                }
                 auto& target = get_parameter_for_assign(c.v[0], scopes, c.v[0].with_type);
-                return assign_object_value(target, eval_scoped(c.v[1], scopes), c.v[0], &c);
+                return assign_object_value(target, std::move(value), c.v[0], &c);
             }
             if (c.str == "+=" || c.str == "-=" || c.str == "*=" || c.str == "/=" || c.str == "%="
                 || c.str == "<<=" || c.str == ">>=" || c.str == "&=" || c.str == "|=" || c.str == "^=")
@@ -3275,8 +3283,6 @@ bool Cifa::register_function(const std::string& name, func_type func)
 {
     if (!validate_registration_name(name)) { return false; }
     functions[name] = std::move(func);
-    ++function_version;
-    ++function_generations[name];
     return true;
 }
 
@@ -3407,7 +3413,7 @@ Object Cifa::run_function(const CalUnit& call_site, std::vector<CalUnit>& vc, Sc
         const auto& state = context.return_states.back();
         if (!has_runtime_error() && !is_exit_requested() && (!state.has_value || !state.value.hasValue()))
         {
-            result = Object::make_no_value(name, format_runtime_frame(call_site));
+            result = Object::no_value(name, format_runtime_frame(call_site));
         }
         context.return_states.pop_back();
         return has_runtime_error() ? make_error_result() : result;
@@ -4141,15 +4147,28 @@ Object Cifa::make_error_result() const
     return Object("", "Error");
 }
 
+std::string Cifa::compiled_source_frame(const CalUnit& location) const
+{
+    return format_runtime_frame(location, compilation_source_line_infos);
+}
+
+void Cifa::persist_compiled_script_functions()
+{
+    for (const auto& [name, overloads] : compilation_functions)
+        for (const auto& [arity, function] : overloads) functions2[name][arity] = function;
+}
+
 bool Cifa::compile_script_internal(std::string script)
 {
+    compile_visible_functions = &functions2;
+    RaiiGuard visible_functions_guard([this]() { compile_visible_functions = nullptr; });
     run_compilation([this, script = std::move(script)]() mutable
         {
             std::set<std::string> visited;
             script = preprocess_includes(script, "<script>", ".", include_dirs, visited);
             compile_pipeline(std::move(script));
         });
-    return compiled && !compile_failed;
+    return !compile_failed;
 }
 
 //从文件运行脚本，使用实例全局变量表
@@ -4158,19 +4177,10 @@ Object Cifa::run_file(const std::string& filename)
     return compile_file_internal(filename) ? run_compilation_result() : make_error_result();
 }
 
-bool Cifa::compile_for_external_runtime(std::string script, CalUnit& root,
-    std::unordered_map<std::string, FunctionOverloads>& functions,
-    std::unordered_map<std::string, std::vector<StructField>>& structs)
-{
-    if (!compile_script_internal(std::move(script))) return false;
-    root = compilation_root;
-    functions = compilation_functions;
-    structs = compilation_struct_defs;
-    return true;
-}
-
 bool Cifa::compile_file_internal(const std::string& filename)
 {
+    compile_visible_functions = &functions2;
+    RaiiGuard visible_functions_guard([this]() { compile_visible_functions = nullptr; });
     run_compilation([this, filename]()
         {
             std::string str;
@@ -4189,7 +4199,7 @@ bool Cifa::compile_file_internal(const std::string& filename)
             str = preprocess_includes(str, normalize_path(filename), dir, include_dirs, visited);
             compile_pipeline(std::move(str));
         });
-    return compiled && !compile_failed;
+    return !compile_failed;
 }
 
 Object Cifa::run_compilation_result()
@@ -4277,7 +4287,6 @@ void Cifa::run_compilation(const std::function<void()>& action)
     compilation_struct_defs.clear();
     compilation_source_line_infos.clear();
     compile_failed = false;
-    compiled = false;
     compiling = true;
     action();
     compiling = false;
@@ -4311,13 +4320,20 @@ void Cifa::compile_pipeline(std::string str)
     if (!compile_failed)
     {
         compilation_root = std::move(c);
-        compiled = true;
         return;
     }
 
     if (output_error)
     {
         print_errors();
+    }
+}
+
+void Cifa::persist_compiled_struct_definitions()
+{
+    for (const auto& [name, fields] : compilation_struct_defs)
+    {
+        struct_defs[name] = fields;
     }
 }
 
@@ -4662,8 +4678,7 @@ void Cifa::set_runtime_error(const std::string& message, const Object* source, c
     error_message = message.empty() ? "runtime error" : message;
     if (source != nullptr && source->getSpecialType() == "NoValue")
     {
-        const auto* object = std::get_if<std::any>(&source->value);
-        const auto* no_value = object == nullptr ? nullptr : std::any_cast<Object::NoValue>(object);
+        const auto* no_value = std::any_cast<Object::NoValue>(&source->value);
         if (no_value != nullptr && !no_value->call_frame.empty())
         {
             error_message += "\nNo return value originated at:\n" + no_value->call_frame;

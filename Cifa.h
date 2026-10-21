@@ -2,12 +2,12 @@
 #include <any>
 #include <array>
 #include <concepts>
+#include <cstdio>
 #include <cstdint>
 #include <cmath>
 #include <deque>
 #include <format>
 #include <functional>
-#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -19,23 +19,52 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
-#include <variant>
 #include <vector>
+#include <version>
+
+#ifdef __cpp_lib_print
+#include <print>
+#else
+namespace std
+{
+template <typename... Args>
+void print(FILE* stream, format_string<Args...> fmt, Args&&... args)
+{
+    const auto text = format(fmt, std::forward<Args>(args)...);
+    std::fwrite(text.data(), 1, text.size(), stream);
+}
+
+template <typename... Args>
+void print(format_string<Args...> fmt, Args&&... args)
+{
+    print(stdout, fmt, std::forward<Args>(args)...);
+}
+
+template <typename... Args>
+void println(FILE* stream, format_string<Args...> fmt, Args&&... args)
+{
+    print(stream, fmt, std::forward<Args>(args)...);
+    std::fputc('\n', stream);
+}
+
+template <typename... Args>
+void println(format_string<Args...> fmt, Args&&... args)
+{
+    print(fmt, std::forward<Args>(args)...);
+    std::puts("");
+}
+}
+#endif
 
 namespace cifa
 {
 struct CalUnit;
 class Cifa;
-class CifaBytecode;
 
 struct Object
 {
     friend CalUnit;
     friend Cifa;
-    friend class CifaBytecode;
-
-    using Storage = std::variant<std::monostate, std::int64_t, double, bool, std::any>;
-
     Object() {}
 
     Object(double v)
@@ -82,14 +111,6 @@ struct Object
     {
         if constexpr (std::is_integral_v<std::decay_t<T>>)
         {
-            if constexpr (std::is_unsigned_v<std::decay_t<T>>)
-            {
-                if (v > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
-                {
-                    report_runtime_error("integer value out of range", this);
-                    return;
-                }
-            }
             value = static_cast<std::int64_t>(v);
         }
         else
@@ -131,15 +152,15 @@ struct Object
 
     bool toBool() const
     {
-        if (const auto* boolean = std::get_if<bool>(&value))
+        if (const auto* boolean = std::any_cast<bool>(&value))
         {
             return *boolean;
         }
-        if (const auto* integer = std::get_if<std::int64_t>(&value))
+        if (const auto* integer = std::any_cast<std::int64_t>(&value))
         {
             return *integer != 0;
         }
-        if (const auto* floating = std::get_if<double>(&value))
+        if (const auto* floating = std::any_cast<double>(&value))
         {
             return *floating != 0.0;
         }
@@ -155,9 +176,9 @@ struct Object
 
     std::int64_t toInt64() const
     {
-        if (const auto* integer = std::get_if<std::int64_t>(&value)) { return *integer; }
-        if (const auto* boolean = std::get_if<bool>(&value)) { return *boolean ? 1 : 0; }
-        if (const auto* floating = std::get_if<double>(&value)) { return static_cast<std::int64_t>(*floating); }
+        if (const auto* integer = std::any_cast<std::int64_t>(&value)) { return *integer; }
+        if (const auto* boolean = std::any_cast<bool>(&value)) { return *boolean ? 1 : 0; }
+        if (const auto* floating = std::any_cast<double>(&value)) { return static_cast<std::int64_t>(*floating); }
         report_conversion_error("int");
         return 0;
     }
@@ -169,15 +190,15 @@ struct Object
 
     double toDouble() const
     {
-        if (const auto* floating = std::get_if<double>(&value))
+        if (const auto* floating = std::any_cast<double>(&value))
         {
             return *floating;
         }
-        if (const auto* integer = std::get_if<std::int64_t>(&value))
+        if (const auto* integer = std::any_cast<std::int64_t>(&value))
         {
             return static_cast<double>(*integer);
         }
-        if (const auto* boolean = std::get_if<bool>(&value))
+        if (const auto* boolean = std::any_cast<bool>(&value))
         {
             return *boolean ? 1.0 : 0.0;
         }
@@ -187,9 +208,9 @@ struct Object
 
     std::string toString() const
     {
-        if (const auto* object = std::get_if<std::any>(&value); object != nullptr && object->type() == typeid(std::string))
+        if (const auto* object = std::any_cast<std::string>(&value))
         {
-            return std::any_cast<std::string>(*object);
+            return *object;
         }
         report_conversion_error("string");
         return "";
@@ -199,21 +220,17 @@ struct Object
     template <typename T>
     T to() const
     {
-        if constexpr (std::same_as<T, std::int64_t>)
+        if constexpr (std::same_as<T, int>)
         {
-            if (const auto* integer = std::get_if<std::int64_t>(&value)) return *integer;
+            return toInt();
         }
         else if constexpr (std::same_as<T, double>)
         {
-            if (const auto* floating = std::get_if<double>(&value)) return *floating;
+            return toDouble();
         }
-        else if constexpr (std::same_as<T, bool>)
+        else if (const auto* object = value_ptr<T>())
         {
-            if (const auto* boolean = std::get_if<bool>(&value)) return *boolean;
-        }
-        if (const auto* object = std::get_if<std::any>(&value); object != nullptr && object->type() == typeid(T))
-        {
-            return std::any_cast<T>(*object);
+            return *object;
         }
         report_conversion_error(typeid(T).name());
         return T();
@@ -224,21 +241,9 @@ struct Object
     template <typename T>
     const T& ref() const
     {
-        if constexpr (std::same_as<T, std::int64_t>)
+        if (const auto* object = value_ptr<T>())
         {
-            if (const auto* integer = std::get_if<std::int64_t>(&value)) return *integer;
-        }
-        else if constexpr (std::same_as<T, double>)
-        {
-            if (const auto* floating = std::get_if<double>(&value)) return *floating;
-        }
-        else if constexpr (std::same_as<T, bool>)
-        {
-            if (const auto* boolean = std::get_if<bool>(&value)) return *boolean;
-        }
-        if (const auto* object = std::get_if<std::any>(&value); object != nullptr && object->type() == typeid(T))
-        {
-            return std::any_cast<const T&>(*object);
+            return *object;
         }
         report_conversion_error(typeid(T).name());
         return empty_reference<T>();
@@ -247,21 +252,9 @@ struct Object
     template <typename T>
     T& ref()
     {
-        if constexpr (std::same_as<T, std::int64_t>)
+        if (auto* object = value_ptr<T>())
         {
-            if (auto* integer = std::get_if<std::int64_t>(&value)) return *integer;
-        }
-        else if constexpr (std::same_as<T, double>)
-        {
-            if (auto* floating = std::get_if<double>(&value)) return *floating;
-        }
-        else if constexpr (std::same_as<T, bool>)
-        {
-            if (auto* boolean = std::get_if<bool>(&value)) return *boolean;
-        }
-        if (auto* object = std::get_if<std::any>(&value); object != nullptr && object->type() == typeid(T))
-        {
-            return std::any_cast<T&>(*object);
+            return *object;
         }
         report_conversion_error(typeid(T).name());
         return empty_reference<T>();
@@ -270,10 +263,7 @@ struct Object
     template <typename T>
     bool isType() const
     {
-        if constexpr (std::same_as<T, std::int64_t> || std::same_as<T, double> || std::same_as<T, bool>)
-            return std::holds_alternative<T>(value);
-        else if (const auto* object = std::get_if<std::any>(&value)) return object->type() == typeid(T);
-        else return false;
+        return std::any_cast<T>(&value) != nullptr;
     }
 
     bool isNumber() const
@@ -288,7 +278,7 @@ struct Object
 
     bool isEffectNumber() const { return isNumber() && !std::isnan(toDouble()) && !std::isinf(toDouble()); }
 
-    bool hasValue() const { return !std::holds_alternative<std::monostate>(value); }
+    bool hasValue() const { return value.has_value(); }
 
     const std::string& getSpecialType() const { return type1; }
 
@@ -298,11 +288,7 @@ struct Object
 
     std::type_info const& getType() const
     {
-        if (std::holds_alternative<std::int64_t>(value)) return typeid(std::int64_t);
-        if (std::holds_alternative<double>(value)) return typeid(double);
-        if (std::holds_alternative<bool>(value)) return typeid(bool);
-        if (const auto* object = std::get_if<std::any>(&value)) return object->type();
-        return typeid(void);
+        return value.has_value() ? value.type() : typeid(void);
     }
 
 private:
@@ -312,7 +298,8 @@ private:
         std::string call_frame;
     };
 
-    static Object make_no_value(const std::string& function_name, std::string call_frame)
+public:
+    static Object no_value(const std::string& function_name, std::string call_frame)
     {
         Object result;
         result.value = std::any(NoValue{ function_name, std::move(call_frame) });
@@ -320,14 +307,15 @@ private:
         return result;
     }
 
+private:
+
     bool report_no_value() const
     {
         if (type1 != "NoValue")
         {
             return false;
         }
-        const auto* object = std::get_if<std::any>(&value);
-        const auto* no_value = object == nullptr ? nullptr : std::any_cast<NoValue>(object);
+        const auto* no_value = std::any_cast<NoValue>(&value);
         const std::string function_name = no_value == nullptr ? "<unknown>" : no_value->function_name;
         report_runtime_error("function '" + function_name + "' has no return value", this);
         return true;
@@ -347,6 +335,18 @@ private:
         static thread_local T empty{};
         empty = T{};
         return empty;
+    }
+
+    template <typename T>
+    const T* value_ptr() const
+    {
+        return std::any_cast<T>(&value);
+    }
+
+    template <typename T>
+    T* value_ptr()
+    {
+        return std::any_cast<T>(&value);
     }
 
     static void report_runtime_error(const std::string& message, const Object* source)
@@ -372,7 +372,7 @@ private:
 
     inline static thread_local std::vector<std::function<void(const std::string&, const Object*)>> runtime_error_reporters;
 
-    Storage value;
+    std::any value;
     std::type_index bound_type = typeid(void);
     std::string declared_type_name;
     std::string element_type_name;
@@ -464,73 +464,11 @@ struct SourceLineInfo
 
 class Cifa
 {
-    friend class CifaBytecode;
 public:
     using func_type = std::function<Object(ObjectVector&)>;
-    using ScopeStack = std::vector<std::unordered_map<std::string, Object>>;
+    using ScopeStack = std::deque<std::unordered_map<std::string, Object>>;
 
 private:
-    template <typename Arg>
-    static decltype(auto) object_to_cpp_arg(Object& o)
-    {
-        using T = std::remove_cvref_t<Arg>;
-        if constexpr (std::is_same_v<T, Object>)
-        {
-            if constexpr (std::is_lvalue_reference_v<Arg>)
-            {
-                return static_cast<Arg>(o);
-            }
-            else
-            {
-                return o;
-            }
-        }
-        else if constexpr (std::is_same_v<T, std::string>)
-        {
-            return o.toString();
-        }
-        else if constexpr (std::is_same_v<T, bool>)
-        {
-            return o.toBool();
-        }
-        else if constexpr (std::is_integral_v<T>)
-        {
-            const auto number = o.toInt64();
-            if (!std::in_range<T>(number))
-            {
-                o.report_conversion_error(typeid(T).name());
-                return T{};
-            }
-            return static_cast<T>(number);
-        }
-        else if constexpr (std::is_floating_point_v<T>)
-        {
-            return static_cast<T>(o.toDouble());
-        }
-        else
-        {
-            return o.to<T>();
-        }
-    }
-
-    template <typename R, typename... Args, size_t... I>
-    Object call_registered_function(R (*func)(Args...), ObjectVector& args, std::index_sequence<I...>)
-    {
-        if constexpr (std::is_void_v<R>)
-        {
-            func(object_to_cpp_arg<Args>(args[I])...);
-            return Object();
-        }
-        else if constexpr (std::is_same_v<std::remove_cvref_t<R>, Object>)
-        {
-            return func(object_to_cpp_arg<Args>(args[I])...);
-        }
-        else
-        {
-            return Object(func(object_to_cpp_arg<Args>(args[I])...));
-        }
-    }
-
     //运算符，此处的顺序即优先级，单目和右结合由下面的列表判断
     inline static const std::vector<std::vector<std::string>> ops = { { "::", ".", "++", "--" }, { "~", "!" }, { "*", "/", "%" }, { "+", "-" }, { "<<", ">>" }, { ">", "<", ">=", "<=" }, { "==", "!=" }, { "&" }, { "^" }, { "|" }, { "&&" }, { ":", "?" }, { "||" }, { "=", "*=", "/=", "%=", "+=", "-=", "<<=", ">>=", "&=", "|=", "^=" }, { "," } };
     //单目运算符全部是右结合
@@ -549,6 +487,7 @@ private:
         std::type_index identity;
         std::function<Object(const Object&)> convert;
     };
+protected:
     std::unordered_map<std::string, RegisteredType> registered_types;
     std::unordered_map<std::type_index, std::string> type_names;
     //内置的运算符表示列表，用户可扩展运算符时会用到，注意这些运算符在语法分析阶段会被转换为对应的符号（如and转换为&&），因此用户扩展时也应使用符号形式的运算符
@@ -557,15 +496,17 @@ private:
     inline static const std::set<std::string> builtin_methods = { "push_back", "pop_back", "resize", "reserve", "insert", "erase", "clear", "contains", "keys" };
 
     std::unordered_map<std::string, func_type> functions;     //在宿主程序中注册的函数
-    size_t function_version = 0;
-    std::unordered_map<std::string, size_t> function_generations;
-    std::unordered_map<std::string, size_t> builtin_function_generations;
     std::unordered_map<std::string, FunctionOverloads> functions2;    //执行脚本后注册的全局脚本函数
     std::unordered_map<std::string, std::vector<StructField>> struct_defs;    //执行脚本后注册的全局 struct
 
     std::unordered_map<std::string, void*> user_data;
     std::unordered_map<std::string, Object> global_variables;    //C++ 注册变量与脚本顶层变量共用的实例全局表
     std::vector<std::string> include_dirs;                  //#include 搜索目录
+    CalUnit compilation_root;
+    std::unordered_map<std::string, FunctionOverloads> compilation_functions;
+    std::unordered_map<std::string, std::vector<StructField>> compilation_struct_defs;
+
+private:
 
     struct ErrorMessage
     {
@@ -642,15 +583,11 @@ private:
     };
 
     std::deque<ExecutionContext> execution_contexts;
-    CalUnit compilation_root;
-    std::unordered_map<std::string, FunctionOverloads> compilation_functions;
-    std::unordered_map<std::string, std::vector<StructField>> compilation_struct_defs;
     std::vector<SourceLineInfo> compilation_source_line_infos;
     const std::unordered_map<std::string, FunctionOverloads>* compile_visible_functions = nullptr;
     const std::unordered_map<std::string, std::vector<StructField>>* compile_visible_struct_defs = nullptr;
     const std::unordered_set<std::string>* compile_visible_host_functions = nullptr;
     bool compiling = false;
-    bool compiled = false;
     bool compile_failed = false;
     ErrorSet errors;
     std::vector<std::string> runtime_error_call_stack;
@@ -672,28 +609,6 @@ public:
     std::string registered_type_name(const Object& object) const;
 
     bool register_function(const std::string& name, func_type func);
-
-    template <typename R, typename... Args>
-    bool register_function(const std::string& name, R (*func)(Args...))
-    {
-        if (!validate_registration_name(name))
-        {
-            return false;
-        }
-        functions[name] = [this, name, func](ObjectVector& args) -> Object
-        {
-            constexpr size_t argc = sizeof...(Args);
-            if (args.size() != argc)
-            {
-                set_runtime_error("function '" + name + "' expects " + std::to_string(argc) + " arguments, got " + std::to_string(args.size()));
-                return Object();
-            }
-            return call_registered_function(func, args, std::index_sequence_for<Args...>{});
-        };
-        ++function_version;
-        ++function_generations[name];
-        return true;
-    }
 
     bool register_user_data(const std::string& name, void* p);
     bool register_parameter(const std::string& name, Object o);
@@ -738,12 +653,6 @@ public:
     Object run_script(std::string script);
     Object run_file(const std::string& filename);
 
-    // Frontend-only bridge for independent runtimes. This performs preprocessing,
-    // parsing, function/struct collection, and static checks without executing.
-    bool compile_for_external_runtime(std::string script, CalUnit& root,
-        std::unordered_map<std::string, FunctionOverloads>& functions,
-        std::unordered_map<std::string, std::vector<StructField>>& structs);
-
     bool has_error() const;
 
     std::string get_errors_str() const;
@@ -760,6 +669,12 @@ public:
 
     std::string get_runtime_error() const;
     bool has_runtime_error() const;
+    const std::unordered_map<std::string, func_type>& registered_functions() const { return functions; }
+    const std::unordered_map<std::string, Object>& registered_globals() const { return global_variables; }
+    std::string compiled_source_frame(const CalUnit& location) const;
+    void update_registered_global(const std::string& name, Object value) { global_variables[name] = std::move(value); }
+    void persist_compiled_script_functions();
+    void persist_compiled_struct_definitions();
 
     //用户可扩展的运算符函数列表
     template <typename T>
@@ -812,9 +727,11 @@ private:
     const std::vector<SourceLineInfo>& active_source_line_infos() const;
     void record_error(ErrorMessage error);
 
-private:
+protected:
     bool compile_script_internal(std::string script);
     bool compile_file_internal(const std::string& filename);
+
+private:
     static bool parse_number_literal(const std::string& text, Object& value);
     Object run_compilation_result();
     FunctionOverloads* find_script_function(const std::string& name);

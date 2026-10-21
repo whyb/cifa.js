@@ -1,25 +1,39 @@
 #include "CifaBytecode.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cstring>
 #include <format>
 #include <map>
-#include <set>
 #include <string>
 #include <string_view>
-#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
-namespace cifa
-{
-namespace
-{
-void appendJsonString(std::string& output, std::string_view value)
+namespace cifa {
+namespace {
+
+constexpr std::size_t profile_instruction_limit = 2000000;
+const char* const lua_opcode_names[] = {
+    "MOVE", "LOADI", "LOADF", "LOADK", "LOADKX", "LOADFALSE", "LFALSESKIP", "LOADTRUE", "LOADNIL",
+    "GETUPVAL", "SETUPVAL", "GETTABUP", "GETTABLE", "GETI", "GETFIELD",
+    "SETTABUP", "SETTABLE", "SETI", "SETFIELD", "NEWTABLE", "SELF",
+    "ADDI", "ADDK", "SUBK", "MULK", "MODK", "POWK", "DIVK", "IDIVK",
+    "BANDK", "BORK", "BXORK", "SHRI", "SHLI",
+    "ADD", "SUB", "MUL", "MOD", "POW", "DIV", "IDIV", "BAND", "BOR", "BXOR", "SHL", "SHR",
+    "MMBIN", "MMBINI", "MMBINK", "UNM", "BNOT", "NOT", "LEN", "CONCAT", "CLOSE", "TBC", "JMP",
+    "EQ", "LT", "LE", "EQK", "EQI", "LTI", "LEI", "GTI", "GEI", "TEST", "TESTSET",
+    "CALL", "TAILCALL", "RETURN", "RETURN0", "RETURN1", "FORLOOP", "FORPREP",
+    "TFORPREP", "TFORCALL", "TFORLOOP", "SETLIST", "CLOSURE", "VARARG", "VARARGPREP", "EXTRAARG"
+};
+
+void append_json_string(std::string& output, std::string_view value)
 {
     output.push_back('"');
-    for (const unsigned char character : value)
-    {
-        switch (character)
-        {
+    for (const unsigned char character : value) {
+        switch (character) {
         case '"': output += "\\\""; break;
         case '\\': output += "\\\\"; break;
         case '\b': output += "\\b"; break;
@@ -36,32 +50,261 @@ void appendJsonString(std::string& output, std::string_view value)
     output.push_back('"');
 }
 
-std::string jsonString(std::string_view value)
+std::string json_string(std::string_view value)
 {
     std::string result;
-    result.reserve(value.size() + 2);
-    appendJsonString(result, value);
+    append_json_string(result, value);
     return result;
 }
+
+std::string function_id(std::string_view name, std::size_t arity)
+{
+    if (name.empty() || name == "<main>") return "root";
+    return std::string(name) + "/" + std::to_string(arity);
+}
+
+std::string profile_function_id(std::string_view name, std::size_t arity)
+{
+    return function_id(name, arity);
+}
+
+unsigned instruction_opcode(std::uint32_t instruction) { return instruction & 0x7fu; }
+unsigned instruction_a(std::uint32_t instruction) { return (instruction >> 7) & 0xffu; }
+unsigned instruction_b(std::uint32_t instruction) { return (instruction >> 16) & 0xffu; }
+unsigned instruction_c(std::uint32_t instruction) { return (instruction >> 24) & 0xffu; }
+unsigned instruction_bx(std::uint32_t instruction) { return (instruction >> 15) & 0x1ffffu; }
+unsigned instruction_ax(std::uint32_t instruction) { return instruction >> 7; }
+int instruction_sj(std::uint32_t instruction) { return static_cast<int>(instruction_ax(instruction)) - ((1 << 24) - 1); }
+
+std::string opcode_name(unsigned opcode)
+{
+    return opcode < std::size(lua_opcode_names) ? lua_opcode_names[opcode] : "OP" + std::to_string(opcode);
+}
+
+std::string instruction_text(std::uint32_t instruction)
+{
+    const unsigned opcode = instruction_opcode(instruction);
+    const std::string name = opcode_name(opcode);
+    switch (opcode) {
+    case 1: case 2: case 3: case 4: case 79:
+        return std::format("{} A={} Bx={}", name, instruction_a(instruction), instruction_bx(instruction));
+    case 68: case 69: case 76: case 78: case 80:
+        return std::format("{} A={} B={} C={}", name, instruction_a(instruction), instruction_b(instruction), instruction_c(instruction));
+    case 56: case 77:
+        return std::format("{} sJ={}", name, instruction_sj(instruction));
+    case 82:
+        return std::format("{} Ax={}", name, instruction_ax(instruction));
+    default:
+        return std::format("{} A={} B={} C={}", name, instruction_a(instruction), instruction_b(instruction), instruction_c(instruction));
+    }
+}
+
+bool is_condition_opcode(unsigned opcode)
+{
+    return (opcode >= 57 && opcode <= 67);
+}
+
+bool is_terminal_opcode(unsigned opcode)
+{
+    return opcode == 56 || opcode == 69 || opcode == 70 || opcode == 71 || opcode == 72;
+}
+
+bool is_return_opcode(unsigned opcode)
+{
+    return opcode == 70 || opcode == 71 || opcode == 72;
+}
+
+std::size_t jump_target(unsigned opcode, std::size_t pc, std::uint32_t instruction, std::size_t size)
+{
+    std::ptrdiff_t target = static_cast<std::ptrdiff_t>(pc + 1);
+    if (opcode == 56 || opcode == 77) target += instruction_sj(instruction);
+    else if (opcode == 74 || opcode == 75) target += instruction_bx(instruction);
+    else if (opcode == 73) target -= instruction_bx(instruction);
+    if (target < 0) return 0;
+    return std::min<std::size_t>(static_cast<std::size_t>(target), size);
+}
+
+struct ParsedConstant {
+    enum class Kind { Integer, Number, String, Boolean } kind = Kind::Integer;
+    std::int64_t integer = 0;
+    double number = 0;
+    bool boolean = false;
+    std::string string;
+};
+
+struct ParsedProto {
+    unsigned params = 0;
+    unsigned maxstack = 0;
+    std::vector<std::uint32_t> code;
+    std::vector<ParsedConstant> constants;
+    std::vector<std::pair<bool, unsigned>> upvalues;
+    std::vector<ParsedProto> children;
+};
+
+class ChunkReader {
+public:
+    explicit ChunkReader(const std::vector<std::uint8_t>& bytes) : bytes_(bytes) {}
+
+    bool parse(ParsedProto& root, std::string& error)
+    {
+        if (bytes_.size() < 12 || !std::equal(bytes_.begin(), bytes_.begin() + 4, std::string_view("\x1bLua", 4).begin())) {
+            error = "invalid Lua bytecode signature";
+            return false;
+        }
+        position_ = 12;
+        if (!read_byte() || !read_byte() || !read_byte()) return fail(error, "invalid Lua numeric layout");
+        std::int64_t magic = 0;
+        if (!read_raw(magic) || magic != 0x5678) return fail(error, "invalid Lua endianness marker");
+        double number = 0;
+        if (!read_raw(number)) return fail(error, "invalid Lua number marker");
+        if (!read_byte()) return fail(error, "invalid Lua format marker");
+        return read_proto(root, error);
+    }
+
+private:
+    const std::vector<std::uint8_t>& bytes_;
+    std::size_t position_ = 0;
+
+    bool fail(std::string& error, std::string message) const
+    {
+        error = std::move(message);
+        return false;
+    }
+
+    bool require(std::size_t count) const { return count <= bytes_.size() - std::min(position_, bytes_.size()); }
+
+    bool read_byte(std::uint8_t& value)
+    {
+        if (!require(1)) return false;
+        value = bytes_[position_++];
+        return true;
+    }
+
+    unsigned read_byte()
+    {
+        std::uint8_t value = 0;
+        return read_byte(value) ? value : 0xffffffffu;
+    }
+
+    template <typename T>
+    bool read_raw(T& value)
+    {
+        if (!require(sizeof(T))) return false;
+        std::memcpy(&value, bytes_.data() + position_, sizeof(T));
+        position_ += sizeof(T);
+        return true;
+    }
+
+    bool read_size(std::size_t& value)
+    {
+        value = 0;
+        unsigned shift = 0;
+        while (true) {
+            std::uint8_t byte = 0;
+            if (!read_byte(byte)) return false;
+            value |= static_cast<std::size_t>(byte & 0x7fu) << shift;
+            if ((byte & 0x80u) == 0) return true;
+            shift += 7;
+            if (shift >= sizeof(std::size_t) * 8) return false;
+        }
+    }
+
+    bool read_string(std::string& value)
+    {
+        std::size_t size = 0;
+        if (!read_size(size)) return false;
+        if (size == 0) {
+            value.clear();
+            return true;
+        }
+        if (!require(size)) return false;
+        value.assign(reinterpret_cast<const char*>(bytes_.data() + position_), size - 1);
+        position_ += size;
+        return true;
+    }
+
+    bool read_proto(ParsedProto& proto, std::string& error)
+    {
+        std::string text;
+        if (!read_string(text)) return fail(error, "truncated Proto source");
+        std::size_t linedefined = 0, lastline = 0, code_size = 0, constant_size = 0, upvalue_size = 0, child_size = 0;
+        std::uint8_t vararg = 0;
+        if (!read_size(linedefined) || !read_size(lastline)) return fail(error, "truncated Proto lines");
+        std::uint8_t params = 0, maxstack = 0;
+        if (!read_byte(params) || !read_byte(vararg) || !read_byte(maxstack)) return fail(error, "truncated Proto frame");
+        proto.params = params;
+        proto.maxstack = maxstack;
+        if (!read_size(code_size) || code_size > 10000000 || !require(code_size * sizeof(std::uint32_t)))
+            return fail(error, "invalid Proto code size");
+        proto.code.resize(code_size);
+        for (auto& instruction : proto.code) if (!read_raw(instruction)) return fail(error, "truncated Proto code");
+
+        if (!read_size(constant_size) || constant_size > 10000000) return fail(error, "invalid Proto constant size");
+        proto.constants.reserve(constant_size);
+        for (std::size_t index = 0; index < constant_size; ++index) {
+            std::uint8_t kind = 0;
+            if (!read_byte(kind)) return fail(error, "truncated Proto constant");
+            ParsedConstant constant;
+            if (kind == 0x03) {
+                constant.kind = ParsedConstant::Kind::Integer;
+                if (!read_raw(constant.integer)) return fail(error, "truncated integer constant");
+            } else if (kind == 0x13) {
+                constant.kind = ParsedConstant::Kind::Number;
+                if (!read_raw(constant.number)) return fail(error, "truncated number constant");
+            } else if (kind == 0x04) {
+                constant.kind = ParsedConstant::Kind::String;
+                if (!read_string(constant.string)) return fail(error, "truncated string constant");
+            } else if (kind == 0x01 || kind == 0x11) {
+                constant.kind = ParsedConstant::Kind::Boolean;
+                constant.boolean = kind == 0x11;
+            } else return fail(error, "unsupported Proto constant kind");
+            proto.constants.push_back(std::move(constant));
+        }
+
+        if (!read_size(upvalue_size) || upvalue_size > 1000000) return fail(error, "invalid Proto upvalue size");
+        for (std::size_t index = 0; index < upvalue_size; ++index) {
+            std::uint8_t instack = 0, slot = 0, kind = 0;
+            if (!read_byte(instack) || !read_byte(slot) || !read_byte(kind)) return fail(error, "truncated Proto upvalue");
+            proto.upvalues.emplace_back(instack != 0, slot);
+        }
+        if (!read_size(child_size) || child_size > 1000000) return fail(error, "invalid Proto child size");
+        proto.children.resize(child_size);
+        for (auto& child : proto.children) if (!read_proto(child, error)) return false;
+
+        std::size_t lineinfo = 0, abslineinfo = 0, locvars = 0, upvalue_names = 0;
+        if (!read_size(lineinfo) || !read_size(abslineinfo) || !read_size(locvars) || !read_size(upvalue_names))
+            return fail(error, "truncated Proto debug tables");
+        for (std::size_t index = 0; index < upvalue_names; ++index) if (!read_string(text)) return fail(error, "truncated Proto upvalue name");
+        return true;
+    }
+};
+
+struct CfgEdge {
+    std::string from, to, kind, label;
+    std::size_t from_pc = 0, to_pc = 0;
+};
+
+struct CfgBlock {
+    std::string id;
+    std::size_t start = 0, end = 0;
+    std::vector<std::string> labels;
+    std::vector<std::pair<std::size_t, std::string>> instructions;
+    std::vector<std::pair<std::size_t, std::string>> calls;
+};
+
 }
 
 std::string CifaBytecode::get_profile_json() const
 {
-    std::string output;
-    output.reserve(32768);
-    output += "{\"version\":1,\"enabled\":";
-    output += profile_state.enabled ? "true" : "false";
+    std::string output = "{\"version\":2,\"enabled\":";
+    output += profile_enabled_ ? "true" : "false";
     output += ",\"truncated\":";
-    output += profile_state.truncated ? "true" : "false";
-    output += ",\"instructionLimit\":";
-    output += std::to_string(profile_state.instruction_limit);
-    output += ",\"instructionCount\":";
-    output += std::to_string(profile_state.instruction_count);
-    output += ",\"totalNs\":";
-    output += std::to_string(profile_state.total_ns);
+    output += profile_truncated_ ? "true" : "false";
+    output += ",\"instructionLimit\":" + std::to_string(profile_instruction_limit);
+    output += ",\"instructionCount\":" + std::to_string(profile_instruction_count_);
+    output += ",\"totalNs\":" + std::to_string(profile_total_ns_);
 
-    auto sortedKeys = [](const auto& values)
-    {
+    auto sorted_keys = [](const auto& values) {
         std::vector<std::string> keys;
         keys.reserve(values.size());
         for (const auto& [key, value] : values) keys.push_back(key);
@@ -70,105 +313,59 @@ std::string CifaBytecode::get_profile_json() const
     };
 
     output += ",\"instructions\":[";
-    {
-        const auto keys = sortedKeys(profile_state.instructions);
-        for (size_t index = 0; index < keys.size(); ++index)
-        {
-            if (index != 0) output += ",";
-            const auto& key = keys[index];
-            const auto& metric = profile_state.instructions.at(key);
-            const size_t separator = key.rfind('#');
-            const std::string function = separator == std::string::npos ? key : key.substr(0, separator);
-            const std::string pc = separator == std::string::npos ? "0" : key.substr(separator + 1);
-            output += "{\"key\":";
-            output += jsonString(key);
-            output += ",\"function\":";
-            output += jsonString(function);
-            output += ",\"pc\":";
-            output += pc;
-            output += ",\"count\":";
-            output += std::to_string(metric.count);
-            output += ",\"timeNs\":";
-            output += std::to_string(metric.time_ns);
-            output += "}";
-        }
+    auto keys = sorted_keys(profile_instructions_);
+    for (std::size_t index = 0; index < keys.size(); ++index) {
+        const auto& key = keys[index];
+        const auto& metric = profile_instructions_.at(key);
+        const auto separator = key.rfind('#');
+        output += (index ? "," : "") + json_string("x").substr(0, 0);
+        output += "{\"key\":" + json_string(key);
+        output += ",\"function\":" + json_string(separator == std::string::npos ? key : key.substr(0, separator));
+        output += ",\"pc\":" + (separator == std::string::npos ? std::string("0") : key.substr(separator + 1));
+        output += ",\"count\":" + std::to_string(metric.count) + ",\"timeNs\":" + std::to_string(metric.time_ns) + "}";
     }
     output += "],\"functions\":[";
-    {
-        const auto keys = sortedKeys(profile_state.functions);
-        for (size_t index = 0; index < keys.size(); ++index)
-        {
-            if (index != 0) output += ",";
-            const auto& key = keys[index];
-            const auto& metric = profile_state.functions.at(key);
-            output += "{\"id\":";
-            output += jsonString(key);
-            output += ",\"calls\":";
-            output += std::to_string(metric.calls);
-            output += ",\"instructions\":";
-            output += std::to_string(metric.instructions);
-            output += ",\"selfNs\":";
-            output += std::to_string(metric.self_ns);
-            output += ",\"totalNs\":";
-            output += std::to_string(metric.total_ns);
-            output += "}";
-        }
+    keys = sorted_keys(profile_functions_);
+    for (std::size_t index = 0; index < keys.size(); ++index) {
+        const auto& key = keys[index];
+        const auto& metric = profile_functions_.at(key);
+        output += (index ? "," : "");
+        output += "{\"id\":" + json_string(key) + ",\"calls\":" + std::to_string(metric.calls);
+        output += ",\"instructions\":" + std::to_string(metric.instructions);
+        output += ",\"selfNs\":" + std::to_string(metric.self_ns) + ",\"totalNs\":" + std::to_string(metric.total_ns) + "}";
     }
     output += "],\"edges\":[";
-    {
-        const auto keys = sortedKeys(profile_state.edges);
-        for (size_t index = 0; index < keys.size(); ++index)
-        {
-            if (index != 0) output += ",";
-            const auto& key = keys[index];
-            const auto& metric = profile_state.edges.at(key);
-            const size_t separator = key.rfind('#');
-            const size_t arrow = key.find('>', separator == std::string::npos ? 0 : separator + 1);
-            const std::string function = separator == std::string::npos ? key : key.substr(0, separator);
-            const std::string fromPc = separator == std::string::npos || arrow == std::string::npos
-                ? "0" : key.substr(separator + 1, arrow - separator - 1);
-            const std::string toPc = arrow == std::string::npos ? "0" : key.substr(arrow + 1);
-            output += "{\"key\":";
-            output += jsonString(key);
-            output += ",\"function\":";
-            output += jsonString(function);
-            output += ",\"fromPc\":";
-            output += fromPc;
-            output += ",\"toPc\":";
-            output += toPc;
-            output += ",\"count\":";
-            output += std::to_string(metric.count);
-            output += ",\"timeNs\":";
-            output += std::to_string(metric.time_ns);
-            output += "}";
-        }
+    keys = sorted_keys(profile_edges_);
+    for (std::size_t index = 0; index < keys.size(); ++index) {
+        const auto& key = keys[index];
+        const auto& metric = profile_edges_.at(key);
+        const auto separator = key.rfind('#');
+        const auto arrow = key.find('>', separator == std::string::npos ? 0 : separator + 1);
+        const std::string function = separator == std::string::npos ? key : key.substr(0, separator);
+        const std::string from = separator == std::string::npos || arrow == std::string::npos ? "0" : key.substr(separator + 1, arrow - separator - 1);
+        const std::string to = arrow == std::string::npos ? "0" : key.substr(arrow + 1);
+        output += (index ? "," : "");
+        output += "{\"key\":" + json_string(key) + ",\"function\":" + json_string(function);
+        output += ",\"fromPc\":" + from + ",\"toPc\":" + to;
+        output += ",\"count\":" + std::to_string(metric.count) + ",\"timeNs\":" + std::to_string(metric.time_ns) + "}";
     }
     output += "],\"flames\":[";
-    {
-        const auto keys = sortedKeys(profile_state.flames);
-        for (size_t index = 0; index < keys.size(); ++index)
-        {
-            if (index != 0) output += ",";
-            const auto& key = keys[index];
-            const auto& metric = profile_state.flames.at(key);
-            output += "{\"path\":[";
-            size_t start = 0;
-            size_t pathIndex = 0;
-            while (start <= key.size())
-            {
-                const size_t separator = key.find('\x1f', start);
-                if (pathIndex != 0) output += ",";
-                output += jsonString(key.substr(start, separator == std::string::npos ? std::string::npos : separator - start));
-                ++pathIndex;
-                if (separator == std::string::npos) break;
-                start = separator + 1;
-            }
-            output += "],\"selfNs\":";
-            output += std::to_string(metric.self_ns);
-            output += ",\"totalNs\":";
-            output += std::to_string(metric.total_ns);
-            output += "}";
+    keys = sorted_keys(profile_flames_);
+    for (std::size_t index = 0; index < keys.size(); ++index) {
+        const auto& key = keys[index];
+        const auto& metric = profile_flames_.at(key);
+        output += (index ? "," : "") + std::string("{\"path\":[");
+        std::size_t start = 0;
+        bool first = true;
+        while (start <= key.size()) {
+            const auto separator = key.find('\x1f', start);
+            const auto end = separator == std::string::npos ? key.size() : separator;
+            output += (first ? "" : ",") + json_string(key.substr(start, end - start));
+            first = false;
+            if (separator == std::string::npos) break;
+            start = separator + 1;
         }
+        output += "],\"selfNs\":" + std::to_string(metric.self_ns) + ",\"totalNs\":" + std::to_string(metric.total_ns) + "}";
     }
     output += "]}";
     return output;
@@ -176,656 +373,236 @@ std::string CifaBytecode::get_profile_json() const
 
 std::string CifaBytecode::get_cfg_json() const
 {
-    std::string output;
-    output.reserve(65536);
+    std::string translation_error;
+    ParsedProto root;
+    ChunkReader reader(chunk_);
+    if (!reader.parse(root, translation_error)) {
+        return "{\"version\":2,\"success\":false,\"translationError\":" + json_string(translation_error)
+            + ",\"errors\":[],\"entry\":\"root\",\"functions\":[]}";
+    }
 
-    auto appendSource = [&](std::string& target, const SourceLocation* location)
-    {
-        target += "{\"file\":";
-        target += jsonString(location == nullptr ? std::string_view{} : std::string_view(location->filename));
-        target += ",\"line\":";
-        target += std::to_string(location == nullptr ? 0 : location->line);
-        target += ",\"col\":";
-        target += std::to_string(location == nullptr ? 0 : location->col);
-        target += ",\"text\":";
-        target += jsonString(location == nullptr ? std::string_view{} : std::string_view(location->text));
-        target += ",\"node\":";
-        target += jsonString(location == nullptr ? std::string_view{} : std::string_view(location->str));
-        target += "}";
-    };
+    std::vector<std::pair<std::string, std::size_t>> catalog;
+    for (const auto& [name, overloads] : functions2)
+        for (const auto& [arity, function] : overloads) catalog.emplace_back(name, arity);
 
-    auto sourceAt = [&](const SourceRef& reference) -> const SourceLocation*
-    {
-        if (reference.id == 0 || reference.id > sources.size()) return nullptr;
-        return &sources[reference.id - 1];
-    };
+    std::vector<ParsedProto*> protos{&root};
+    std::vector<std::string> ids{"root"};
+    std::vector<std::string> names{"<main>"};
+    std::vector<std::size_t> arities{0};
+    for (std::size_t index = 0; index < root.children.size(); ++index) {
+        auto& child = root.children[index];
+        std::string name = index < catalog.size() ? catalog[index].first : "function" + std::to_string(index + 1);
+        const std::size_t arity = index < catalog.size() ? catalog[index].second : child.params;
+        protos.push_back(&child);
+        names.push_back(name);
+        arities.push_back(arity);
+        ids.push_back(function_id(name, arity));
+    }
 
-    auto nameAt = [&](size_t index) -> const std::string&
-    {
-        static const std::string unknown = "<unknown>";
-        return index < names.size() ? names[index] : unknown;
-    };
-
-    auto opcodeName = [](Opcode opcode) -> std::string_view
-    {
-        switch (opcode)
-        {
-        case Opcode::Constant: return "Constant";
-        case Opcode::ConstantLocal: return "ConstantLocal";
-        case Opcode::Load: return "Load";
-        case Opcode::LoadLocal: return "LoadLocal";
-        case Opcode::DeclareLocal: return "DeclareLocal";
-        case Opcode::StoreLocal: return "StoreLocal";
-        case Opcode::IncrementLocal: return "IncrementLocal";
-        case Opcode::Add: return "Add";
-        case Opcode::Subtract: return "Subtract";
-        case Opcode::Multiply: return "Multiply";
-        case Opcode::Divide: return "Divide";
-        case Opcode::Modulo: return "Modulo";
-        case Opcode::Less: return "Less";
-        case Opcode::Greater: return "Greater";
-        case Opcode::LessEqual: return "LessEqual";
-        case Opcode::GreaterEqual: return "GreaterEqual";
-        case Opcode::Equal: return "Equal";
-        case Opcode::NotEqual: return "NotEqual";
-        case Opcode::BitAnd: return "BitAnd";
-        case Opcode::BitOr: return "BitOr";
-        case Opcode::BitXor: return "BitXor";
-        case Opcode::ShiftLeft: return "ShiftLeft";
-        case Opcode::ShiftRight: return "ShiftRight";
-        case Opcode::Positive: return "Positive";
-        case Opcode::Negative: return "Negative";
-        case Opcode::LogicalNot: return "LogicalNot";
-        case Opcode::BitNot: return "BitNot";
-        case Opcode::Cast: return "Cast";
-        case Opcode::Size: return "Size";
-        case Opcode::MathUnary: return "MathUnary";
-        case Opcode::MathBinary: return "MathBinary";
-        case Opcode::Empty: return "Empty";
-        case Opcode::Jump: return "Jump";
-        case Opcode::Branch: return "Branch";
-        case Opcode::AndBranch: return "AndBranch";
-        case Opcode::OrBranch: return "OrBranch";
-        case Opcode::LogicalAnd: return "LogicalAnd";
-        case Opcode::LogicalOr: return "LogicalOr";
-        case Opcode::Return: return "Return";
-        case Opcode::ReleaseLocal: return "ReleaseLocal";
-        case Opcode::PrepareStore: return "PrepareStore";
-        case Opcode::Store: return "Store";
-        case Opcode::Increment: return "Increment";
-        case Opcode::Switch: return "Switch";
-        case Opcode::CallBegin: return "CallBegin";
-        case Opcode::Call: return "Call";
-        case Opcode::Peek: return "Peek";
-        case Opcode::Array: return "Array";
-        case Opcode::Index: return "Index";
-        case Opcode::IndexLocal: return "IndexLocal";
-        case Opcode::Range: return "Range";
-        case Opcode::MethodCheck: return "MethodCheck";
-        case Opcode::MethodCall: return "MethodCall";
-        case Opcode::MethodPush: return "MethodPush";
-        case Opcode::ArrayPushGlobal: return "ArrayPushGlobal";
-        case Opcode::ArrayPushGlobalLocal: return "ArrayPushGlobalLocal";
-        case Opcode::Member: return "Member";
-        case Opcode::NumericBinary: return "NumericBinary";
-        case Opcode::NumericBinaryLocal: return "NumericBinaryLocal";
-        case Opcode::NumericCompareBranch: return "NumericCompareBranch";
-        case Opcode::NumericForNext: return "NumericForNext";
-        case Opcode::IntIncrementLocal: return "IntIncrementLocal";
-        case Opcode::IntForNext: return "IntForNext";
-        case Opcode::RegisterBinary: return "RegisterBinary";
-        case Opcode::Exit: return "Exit";
-        case Opcode::Removed: return "Removed";
-        }
-        return "Unknown";
-    };
-
-    auto mathKindName = [](MathKind kind) -> std::string_view
-    {
-        switch (kind)
-        {
-        case MathKind::None: return "";
-        case MathKind::Abs: return "abs";
-        case MathKind::Sqrt: return "sqrt";
-        case MathKind::Cbrt: return "cbrt";
-        case MathKind::Round: return "round";
-        case MathKind::Trunc: return "trunc";
-        case MathKind::NearbyInt: return "nearbyint";
-        case MathKind::Rint: return "rint";
-        case MathKind::Ceil: return "ceil";
-        case MathKind::Floor: return "floor";
-        case MathKind::Sin: return "sin";
-        case MathKind::Cos: return "cos";
-        case MathKind::Tan: return "tan";
-        case MathKind::Asin: return "asin";
-        case MathKind::Acos: return "acos";
-        case MathKind::Atan: return "atan";
-        case MathKind::Sinh: return "sinh";
-        case MathKind::Cosh: return "cosh";
-        case MathKind::Tanh: return "tanh";
-        case MathKind::Exp: return "exp";
-        case MathKind::Log: return "log";
-        case MathKind::Log2: return "log2";
-        case MathKind::Log10: return "log10";
-        case MathKind::Erf: return "erf";
-        case MathKind::Erfc: return "erfc";
-        case MathKind::TGamma: return "tgamma";
-        case MathKind::LGamma: return "lgamma";
-        case MathKind::Atan2: return "atan2";
-        case MathKind::Pow: return "pow";
-        case MathKind::Hypot: return "hypot";
-        case MathKind::Fmod: return "fmod";
-        case MathKind::Remainder: return "remainder";
-        case MathKind::CopySign: return "copysign";
-        case MathKind::FDim: return "fdim";
-        case MathKind::FMax: return "fmax";
-        case MathKind::FMin: return "fmin";
-        }
-        return "";
-    };
-
-    auto constantSummary = [&](size_t index) -> std::string
-    {
-        if (index >= constants.size()) return "<invalid constant>";
-        const auto& constant = constants[index];
-        const auto& value = constant.value;
-        std::string summary;
-        if (value.empty()) summary = "empty";
-        else if (const auto* integer = value.get_if<std::int64_t>()) summary = std::format("int {}", *integer);
-        else if (const auto* floating = value.get_if<double>()) summary = std::format("float {}", *floating);
-        else if (const auto* boolean = value.get_if<bool>()) summary = *boolean ? "bool true" : "bool false";
-        else if (const auto* text = value.resource<std::pmr::string>()) summary = "string " + jsonString(*text);
-        else summary = "resource";
-        return summary;
-    };
-
-    auto writeOperationName = [](WriteOperation operation) -> std::string_view
-    {
-        switch (operation)
-        {
-        case WriteOperation::Assign: return "=";
-        case WriteOperation::Add: return "+=";
-        case WriteOperation::Subtract: return "-=";
-        case WriteOperation::Multiply: return "*=";
-        case WriteOperation::Divide: return "/=";
-        case WriteOperation::Modulo: return "%=";
-        case WriteOperation::BitAnd: return "&=";
-        case WriteOperation::BitOr: return "|=";
-        case WriteOperation::BitXor: return "^=";
-        case WriteOperation::ShiftLeft: return "<<=";
-        case WriteOperation::ShiftRight: return ">>=";
-        case WriteOperation::PostAdd: return "post++";
-        case WriteOperation::PostSubtract: return "post--";
-        case WriteOperation::Invalid: return "invalid";
-        }
-        return "invalid";
-    };
-
-    auto callAt = [&](size_t index) -> const CallSite*
-    {
-        return index < calls.size() ? &calls[index] : nullptr;
-    };
-
-    auto instructionText = [&](const Instruction& instruction, const Instructions& instructions) -> std::string
-    {
-        const auto opcode = opcodeName(instruction.opcode);
-        switch (instruction.opcode)
-        {
-        case Opcode::Constant: return std::format("{} #{} = {}", opcode, instruction.operand, constantSummary(instruction.operand));
-        case Opcode::ConstantLocal:
-            return std::format("{} slot {} #{} = {}", opcode, instruction.auxiliary - 1, instruction.operand, constantSummary(instruction.operand));
-        case Opcode::Load: return std::format("{} {}", opcode, nameAt(instruction.operand));
-        case Opcode::LoadLocal:
-        case Opcode::DeclareLocal:
-        case Opcode::StoreLocal:
-        case Opcode::IncrementLocal:
-        case Opcode::ReleaseLocal: return std::format("{} slot {}", opcode, instruction.operand);
-        case Opcode::IntIncrementLocal:
-            return std::format("{} slot {} [{}]", opcode, instruction.operand, writeOperationName(instruction.write));
-        case Opcode::IntForNext:
-        {
-            if (instruction.member_site != 0 && instruction.member_site - 1 < instructions.integer_loops.size())
-            {
-                const auto& loop = instructions.integer_loops[instruction.member_site - 1];
-                return std::format("{} slot {} -> body {} / exit {} [{}]", opcode, instruction.operand,
-                    loop.body, loop.exit, writeOperationName(instruction.write));
-            }
-            return std::format("{} slot {} -> {} [{}]", opcode, instruction.operand,
-                instruction.auxiliary, writeOperationName(instruction.write));
-        }
-        case Opcode::Cast: return std::format("{} {}", opcode, nameAt(instruction.operand));
-        case Opcode::Size: return std::format("{} operand={} auxiliary={}", opcode, instruction.operand, instruction.auxiliary);
-        case Opcode::MathUnary:
-        case Opcode::MathBinary:
-        {
-            const auto* call = callAt(instruction.operand);
-            return std::format("{} {}{}", opcode, call == nullptr ? std::string_view("<invalid>") : mathKindName(call->math_kind),
-                call == nullptr ? std::string{} : std::format(" ({})", nameAt(call->name_id)));
-        }
-        case Opcode::Jump: return std::format("{} -> {}", opcode, instruction.operand);
-        case Opcode::Branch:
-        case Opcode::AndBranch:
-        case Opcode::OrBranch:
-        case Opcode::NumericCompareBranch: return std::format("{} -> {} (condition false/short-circuit)", opcode, instruction.operand);
-        case Opcode::NumericForNext:
-            return std::format("{} slot {} -> {} [{}]", opcode, instruction.operand, instruction.auxiliary, writeOperationName(instruction.write));
-        case Opcode::Peek: return std::format("{} {}", opcode, nameAt(instruction.operand));
-        case Opcode::Array: return std::format("{} {} element(s)", opcode, instruction.operand);
-        case Opcode::Index:
-        case Opcode::IndexLocal: return std::format("{} dimensions={} site={}", opcode, instruction.operand, instruction.auxiliary);
-        case Opcode::Range:
-        {
-            const std::string_view phase = instruction.auxiliary == 0 ? "begin"
-                : instruction.auxiliary == 1 ? "next" : "end";
-            if (instruction.variable_site != 0 && instruction.variable_site <= variable_sites.size())
-            {
-                const auto& variable = variable_sites[instruction.variable_site - 1];
-                return std::format("{} range={} phase={} var={}", opcode, instruction.operand, phase,
-                    nameAt(variable.name_id));
-            }
-            return std::format("{} range={} phase={}", opcode, instruction.operand, phase);
-        }
-        case Opcode::Switch:
-        {
-            const std::string_view phase = instruction.auxiliary == 0 ? "begin"
-                : instruction.auxiliary == 1 ? "active"
-                : instruction.auxiliary == 2 ? "default"
-                : instruction.auxiliary == 3 ? "case" : "end";
-            return std::format("{} frame={} phase={}", opcode, instruction.operand, phase);
-        }
-        case Opcode::CallBegin:
-        case Opcode::Call:
-        case Opcode::MethodCheck:
-        case Opcode::MethodCall:
-        case Opcode::MethodPush:
-        case Opcode::ArrayPushGlobal:
-        case Opcode::ArrayPushGlobalLocal:
-        {
-            const auto* call = callAt(instruction.operand);
-            if (call == nullptr) return std::format("{} <invalid>", opcode);
-            const size_t arity = instruction.opcode == Opcode::MethodCall
-                ? instruction.auxiliary : call->arguments.size();
-            return std::format("{} {} (arity {})", opcode, nameAt(call->name_id), arity);
-        }
-        case Opcode::Member:
-            if (instruction.member_site != 0 && instruction.member_site <= member_sites.size())
-            {
-                const auto& member = member_sites[instruction.member_site - 1];
-                return std::format("{} {}.{}", opcode, nameAt(member.first), nameAt(member.second));
-            }
-            return std::string(opcode);
-        case Opcode::PrepareStore:
-        case Opcode::Store:
-        case Opcode::Increment:
-            if (instruction.variable_site != 0 && instruction.variable_site <= variable_sites.size())
-            {
-                const auto& variable = variable_sites[instruction.variable_site - 1];
-                return std::format("{} {} [{}]", opcode, nameAt(variable.name_id), writeOperationName(instruction.write));
-            }
-            return std::format("{} [{}]", opcode, writeOperationName(instruction.write));
-        case Opcode::NumericBinary:
-        case Opcode::NumericBinaryLocal:
-            if (instruction.auxiliary < instructions.numeric_operations.size())
-            {
-                const auto& operation = instructions.numeric_operations[instruction.auxiliary];
-                return std::format("{} op={} flags={} site={}", opcode, operation.opcode, operation.flags, instruction.auxiliary);
-            }
-            return std::format("{} site={}", opcode, instruction.auxiliary);
-        case Opcode::RegisterBinary:
-            if (instruction.operand < module_data->register_binary_sites.size())
-            {
-                const auto& site = module_data->register_binary_sites[instruction.operand];
-                return std::format("{} {} site={}", opcode, opcodeName(static_cast<Opcode>(site.code.opcode)), instruction.operand);
-            }
-            return std::format("{} site={}", opcode, instruction.operand);
-        case Opcode::Removed: return "Removed";
-        default: return std::string(opcode);
-        }
-    };
-
-    std::map<std::string, std::map<size_t, std::string>> functionIds;
-    functionIds["<main>"][0] = "root";
-    for (const auto& [name, overloads] : function_code)
-        for (const auto& [arity, function] : overloads)
-            functionIds[name][arity] = "fn:" + name + "@" + std::to_string(arity);
-
-    auto functionId = [&](const std::string& name, size_t arity) -> std::string
-    {
-        const auto nameIt = functionIds.find(name);
-        if (nameIt == functionIds.end()) return {};
-        const auto arityIt = nameIt->second.find(arity);
-        return arityIt == nameIt->second.end() ? std::string{} : arityIt->second;
-    };
-
-    auto writeInstruction = [&](std::string& target, const Instruction& instruction, const Instructions& instructions, size_t pc)
-    {
-        target += "{\"pc\":";
-        target += std::to_string(pc);
-        target += ",\"op\":";
-        target += jsonString(opcodeName(instruction.opcode));
-        target += ",\"text\":";
-        target += jsonString(instructionText(instruction, instructions));
-        target += ",\"operand\":";
-        target += std::to_string(instruction.operand);
-        target += ",\"auxiliary\":";
-        target += std::to_string(instruction.auxiliary);
-        target += ",\"inputOffset\":";
-        target += std::to_string(instruction.input_offset);
-        target += ",\"inputCount\":";
-        target += std::to_string(instruction.input_count);
-        target += ",\"destination\":";
-        target += std::to_string(instruction.destination);
-        target += ",\"write\":";
-        target += jsonString(writeOperationName(instruction.write));
-        target += ",\"discardResult\":";
-        target += instruction.discard_result ? "true" : "false";
-        target += ",\"target\":";
-        if (instruction.opcode == Opcode::Jump || instruction.opcode == Opcode::Branch
-            || instruction.opcode == Opcode::AndBranch || instruction.opcode == Opcode::OrBranch
-            || instruction.opcode == Opcode::NumericCompareBranch)
-            target += std::to_string(instruction.operand);
-        else if (instruction.opcode == Opcode::NumericForNext || instruction.opcode == Opcode::IntForNext)
-        {
-            if (instruction.member_site != 0 && instruction.member_site - 1 < instructions.integer_loops.size())
-                target += std::to_string(instructions.integer_loops[instruction.member_site - 1].body);
-            else
-                target += std::to_string(instruction.auxiliary);
-        }
-        else target += "null";
-        target += ",\"source\":";
-        const SourceRef source = pc < instructions.diagnostics.size() ? instructions.diagnostics[pc].source : SourceRef{};
-        appendSource(target, sourceAt(source));
-
-        if (instruction.opcode == Opcode::Call || instruction.opcode == Opcode::CallBegin
-            || instruction.opcode == Opcode::MethodCheck || instruction.opcode == Opcode::MethodCall
-            || instruction.opcode == Opcode::MethodPush || instruction.opcode == Opcode::ArrayPushGlobal
-            || instruction.opcode == Opcode::ArrayPushGlobalLocal)
-        {
-            if (const auto* call = callAt(instruction.operand))
-            {
-                const auto name = nameAt(call->name_id);
-                const size_t arity = call->arguments.size();
-                target += ",\"call\":{\"name\":";
-                target += jsonString(name);
-                target += ",\"arity\":";
-                target += std::to_string(arity);
-                target += ",\"targetFunction\":";
-                target += jsonString(functionId(name, arity));
-                target += "}";
-            }
-        }
-        target += "}";
-    };
-
-    auto writeModule = [&](std::string& target, const Instructions& instructions,
-        const std::vector<std::string>& labels)
-    {
-        struct Block
-        {
-            size_t start = 0;
-            size_t end = 0;
-            std::vector<std::string> labels;
-        };
-        struct Edge
-        {
-            size_t from = 0;
-            size_t to = 0;
-            size_t fromPc = 0;
-            size_t toPc = 0;
-            std::string kind;
-            std::string label;
-        };
-
-        const size_t count = instructions.code.size();
-        std::vector<bool> leader(count + 1, false);
-        if (count != 0) leader[0] = true;
-        for (size_t pc = 0; pc < count; ++pc)
-        {
-            const auto opcode = instructions.code[pc].opcode;
-            if (opcode == Opcode::Jump || opcode == Opcode::Branch || opcode == Opcode::AndBranch
-                || opcode == Opcode::OrBranch || opcode == Opcode::NumericCompareBranch)
-            {
-                if (instructions.code[pc].operand <= count) leader[instructions.code[pc].operand] = true;
-                if (pc + 1 <= count) leader[pc + 1] = true;
-            }
-            else if (opcode == Opcode::NumericForNext || opcode == Opcode::IntForNext)
-            {
-                if (instructions.code[pc].member_site != 0
-                    && instructions.code[pc].member_site - 1 < instructions.integer_loops.size())
-                {
-                    const auto& loop = instructions.integer_loops[instructions.code[pc].member_site - 1];
-                    if (loop.body <= count) leader[loop.body] = true;
-                    if (loop.exit <= count) leader[loop.exit] = true;
-                }
-                else if (instructions.code[pc].auxiliary <= count)
-                {
-                    leader[instructions.code[pc].auxiliary] = true;
-                }
-                if (pc + 1 <= count) leader[pc + 1] = true;
-            }
-            else if (opcode == Opcode::Return || opcode == Opcode::Exit)
-            {
-                if (pc + 1 <= count) leader[pc + 1] = true;
-            }
-        }
-
-        std::vector<Block> blocks;
-        for (size_t pc = 0; pc < count; ++pc)
-        {
-            if (!leader[pc]) continue;
-            const size_t start = pc;
-            size_t end = pc + 1;
-            while (end < count && !leader[end]) ++end;
-            blocks.push_back({start, end, {}});
-        }
-        if (blocks.empty() && count == 0) blocks.push_back({0, 0, {}});
-
-        for (size_t blockIndex = 0; blockIndex < blocks.size(); ++blockIndex)
-        {
-            auto& blockLabels = blocks[blockIndex].labels;
-            for (const auto& label : labels)
-            {
-                const size_t separator = label.find('@');
-                if (separator == std::string::npos) continue;
-                const size_t pc = static_cast<size_t>(std::stoull(label.substr(separator + 1)));
-                if (pc >= blocks[blockIndex].start && pc < blocks[blockIndex].end)
-                    blockLabels.push_back(label.substr(0, separator));
-            }
-        }
-
-        const size_t exitBlock = blocks.size();
-        std::vector<size_t> blockFor(count + 1, exitBlock);
-        for (size_t blockIndex = 0; blockIndex < blocks.size(); ++blockIndex)
-            for (size_t pc = blocks[blockIndex].start; pc < blocks[blockIndex].end; ++pc)
-                blockFor[pc] = blockIndex;
-
-        std::vector<Edge> edges;
-        std::set<std::tuple<size_t, size_t, std::string>> seenEdges;
-        auto addEdge = [&](size_t from, size_t to, const std::string& kind, const std::string& label, size_t fromPc, size_t toPc)
-        {
-            if (from == to && kind == "fallthrough") return;
-            if (!seenEdges.emplace(from, to, kind).second) return;
-            edges.push_back({from, to, fromPc, toPc, kind, label});
-        };
-
-        for (size_t blockIndex = 0; blockIndex < blocks.size(); ++blockIndex)
-        {
-            const auto& block = blocks[blockIndex];
-            if (block.start == block.end) continue;
-            const size_t lastPc = block.end - 1;
-            const auto& instruction = instructions.code[lastPc];
-            if (instruction.opcode == Opcode::Jump)
-                addEdge(blockIndex, blockFor[instruction.operand], "jump", "jump", lastPc, instruction.operand);
-            else if (instruction.opcode == Opcode::Branch)
-            {
-                addEdge(blockIndex, blockFor[instruction.operand], "false", "false", lastPc, instruction.operand);
-                addEdge(blockIndex, blockFor[block.end], "true", "true", lastPc, block.end);
-            }
-            else if (instruction.opcode == Opcode::AndBranch || instruction.opcode == Opcode::OrBranch
-                || instruction.opcode == Opcode::NumericCompareBranch)
-            {
-                addEdge(blockIndex, blockFor[instruction.operand], "short-circuit", "short-circuit", lastPc, instruction.operand);
-                addEdge(blockIndex, blockFor[block.end], "fallthrough", "", lastPc, block.end);
-            }
-            else if (instruction.opcode == Opcode::NumericForNext || instruction.opcode == Opcode::IntForNext)
-            {
-                if (instruction.member_site != 0 && instruction.member_site - 1 < instructions.integer_loops.size())
-                {
-                    const auto& loop = instructions.integer_loops[instruction.member_site - 1];
-                    addEdge(blockIndex, blockFor[loop.body], "true", "loop", lastPc, loop.body);
-                    addEdge(blockIndex, blockFor[loop.exit], "false", "exit", lastPc, loop.exit);
-                }
-                else
-                {
-                    addEdge(blockIndex, blockFor[instruction.auxiliary], "jump", "loop", lastPc, instruction.auxiliary);
-                    addEdge(blockIndex, blockFor[block.end], "fallthrough", "", lastPc, block.end);
-                }
-            }
-            else if (instruction.opcode == Opcode::Return)
-                addEdge(blockIndex, exitBlock, "return", "return", lastPc, count);
-            else if (instruction.opcode == Opcode::Exit)
-                addEdge(blockIndex, exitBlock, "exit", "exit", lastPc, count);
-            else
-                addEdge(blockIndex, blockFor[block.end], block.end == count ? "fallthrough" : "fallthrough",
-                    "", lastPc, block.end);
-        }
-
-        target += "\"blocks\":[";
-        for (size_t blockIndex = 0; blockIndex < blocks.size(); ++blockIndex)
-        {
-            const auto& block = blocks[blockIndex];
-            if (blockIndex != 0) target += ",";
-            target += "{\"id\":";
-            target += jsonString("b" + std::to_string(blockIndex));
-            target += ",\"start\":";
-            target += std::to_string(block.start);
-            target += ",\"end\":";
-            target += std::to_string(block.end);
-            target += ",\"synthetic\":false,\"labels\":[";
-            for (size_t labelIndex = 0; labelIndex < block.labels.size(); ++labelIndex)
-            {
-                if (labelIndex != 0) target += ",";
-                target += jsonString(block.labels[labelIndex]);
-            }
-            target += "],\"instructions\":[";
-            for (size_t pc = block.start; pc < block.end; ++pc)
-            {
-                if (pc != block.start) target += ",";
-                writeInstruction(target, instructions.code[pc], instructions, pc);
-            }
-            target += "]}";
-        }
-        if (!blocks.empty()) target += ",";
-        target += "{\"id\":\"exit\",\"start\":";
-        target += std::to_string(count);
-        target += ",\"end\":";
-        target += std::to_string(count);
-        target += ",\"synthetic\":true,\"labels\":[],\"instructions\":[]}],";
-        target += "\"edges\":[";
-        for (size_t edgeIndex = 0; edgeIndex < edges.size(); ++edgeIndex)
-        {
-            const auto& edge = edges[edgeIndex];
-            if (edgeIndex != 0) target += ",";
-            target += "{\"from\":";
-            target += jsonString("b" + std::to_string(edge.from));
-            target += ",\"to\":";
-            target += jsonString(edge.to == exitBlock ? "exit" : "b" + std::to_string(edge.to));
-            target += ",\"fromPc\":";
-            target += std::to_string(edge.fromPc);
-            target += ",\"toPc\":";
-            target += std::to_string(edge.toPc);
-            target += ",\"kind\":";
-            target += jsonString(edge.kind);
-            target += ",\"label\":";
-            target += jsonString(edge.label);
-            target += "}";
-        }
-        target += "],\"entryBlock\":";
-        target += jsonString(blocks.empty() ? "exit" : "b0");
-    };
-
-    output += "{\"version\":1,\"success\":";
+    std::string output = "{\"version\":2,\"success\":";
     output += valid() ? "true" : "false";
-    output += ",\"translationError\":";
-    output += jsonString(get_translation_error());
+    output += ",\"translationError\":" + json_string(get_translation_error());
     output += ",\"errors\":[";
     const auto errors = get_errors();
-    for (size_t index = 0; index < errors.size(); ++index)
-    {
-        if (index != 0) output += ",";
-        output += "{\"filename\":";
-        output += jsonString(errors[index].filename);
-        output += ",\"line\":";
-        output += std::to_string(errors[index].line);
-        output += ",\"col\":";
-        output += std::to_string(errors[index].col);
-        output += ",\"message\":";
-        output += jsonString(errors[index].message);
-        output += ",\"source\":";
-        output += jsonString(errors[index].source_text);
-        output += "}";
+    for (std::size_t index = 0; index < errors.size(); ++index) {
+        const auto& error = errors[index];
+        output += (index ? "," : "");
+        output += "{\"filename\":" + json_string(error.filename) + ",\"line\":" + std::to_string(error.line);
+        output += ",\"col\":" + std::to_string(error.col) + ",\"message\":" + json_string(error.message);
+        output += ",\"source\":" + json_string(error.has_source_text ? error.source_text : std::string{}) + "}";
     }
     output += "],\"entry\":\"root\",\"functions\":[";
 
-    size_t functionIndex = 0;
-    auto beginFunction = [&](const std::string& id, const std::string& name, size_t arity, const std::string& returnType,
-        const std::vector<std::string>& parameters, const SourceLocation* bodySource, bool root)
-    {
-        if (functionIndex++ != 0) output += ",";
-        output += "{\"id\":";
-        output += jsonString(id);
-        output += ",\"name\":";
-        output += jsonString(name);
-        output += ",\"arity\":";
-        output += std::to_string(arity);
-        output += ",\"returnType\":";
-        output += jsonString(returnType);
-        output += ",\"parameters\":[";
-        for (size_t parameterIndex = 0; parameterIndex < parameters.size(); ++parameterIndex)
-        {
-            if (parameterIndex != 0) output += ",";
-            output += jsonString(parameters[parameterIndex]);
-        }
-        output += "],\"root\":";
-        output += root ? "true" : "false";
-        output += ",\"source\":";
-        appendSource(output, bodySource);
-        output += ",";
-    };
+    std::unordered_map<unsigned, std::string> root_functions;
 
-    std::vector<std::string> rootLabels;
-    for (const auto& [label, entry] : entry_labels)
-    {
-        if (entry < root_entries.size())
-            rootLabels.push_back(label + "@" + std::to_string(root_entries[entry]));
-    }
-    beginFunction("root", "<main>", 0, "", {}, sourceAt(root_source), true);
-    writeModule(output, root_instructions, rootLabels);
-    output += "}";
+    for (std::size_t function_index = 0; function_index < protos.size(); ++function_index) {
+        const ParsedProto& proto = *protos[function_index];
+        output += (function_index ? "," : "");
+        output += "{\"id\":" + json_string(ids[function_index]) + ",\"name\":" + json_string(names[function_index]);
+        output += ",\"arity\":" + std::to_string(arities[function_index]) + ",\"returnType\":\"\",\"parameters\":[";
+        for (std::size_t parameter = 0; parameter < proto.params; ++parameter)
+            output += (parameter ? "," : "") + json_string("arg" + std::to_string(parameter + 1));
+        output += "],\"root\":" + std::string(function_index == 0 ? "true" : "false");
+        output += ",\"source\":{\"file\":\"\",\"line\":0,\"col\":0,\"text\":\"\",\"node\":\"\"},";
 
-    for (const auto& [name, overloads] : functionIds)
-    {
-        if (name == "<main>") continue;
-        for (const auto& [arity, id] : overloads)
-        {
-            const auto functionIt = function_code.find(name);
-            if (functionIt == function_code.end()) continue;
-            const auto overloadIt = functionIt->second.find(arity);
-            if (overloadIt == functionIt->second.end() || overloadIt->second == nullptr) continue;
-            const auto& function = *overloadIt->second;
-            std::vector<std::string> parameters;
-            for (const auto& parameter : function.parameters)
-            {
-                const std::string type = parameter.type_name.empty() ? "auto" : parameter.type_name;
-                parameters.push_back(type + " " + parameter.name);
+        std::unordered_map<unsigned, std::string> register_functions = function_index == 0
+            ? std::unordered_map<unsigned, std::string>{} : root_functions;
+        for (std::size_t pc = 0; pc < proto.code.size(); ++pc) {
+            const auto instruction = proto.code[pc];
+            const unsigned opcode = instruction_opcode(instruction);
+            if (opcode == 79) {
+                const unsigned child = instruction_bx(instruction);
+                if (child + 1 < ids.size()) register_functions[instruction_a(instruction)] = ids[child + 1];
+            } else if (opcode == 9) {
+                const unsigned upvalue = instruction_b(proto.code[pc]);
+                if (upvalue < proto.upvalues.size() && proto.upvalues[upvalue].first) {
+                    const unsigned source_register = proto.upvalues[upvalue].second;
+                    const auto source = root_functions.find(source_register);
+                    if (source != root_functions.end()) register_functions[instruction_a(proto.code[pc])] = source->second;
+                }
+            } else if (opcode == 11) {
+                const unsigned constant = instruction_c(instruction);
+                if (constant < proto.constants.size() && proto.constants[constant].kind == ParsedConstant::Kind::String) {
+                    const std::string& key = proto.constants[constant].string;
+                    const auto separator = key.rfind('\x1f');
+                    if (separator != std::string::npos) {
+                        std::size_t arity = 0;
+                        const auto tail = std::string_view(key).substr(separator + 1);
+                        std::from_chars(tail.data(), tail.data() + tail.size(), arity);
+                        register_functions[instruction_a(instruction)] = function_id(key.substr(0, separator), arity);
+                    }
+                }
             }
-            beginFunction(id, name, arity, function.return_type, parameters, sourceAt(function.body_source), false);
-            writeModule(output, function.instructions, {});
-            output += "}";
         }
-    }
 
+        if (function_index == 0) root_functions = register_functions;
+
+        std::vector<bool> leaders(proto.code.size(), false);
+        if (!proto.code.empty()) leaders[0] = true;
+        for (std::size_t pc = 0; pc < proto.code.size(); ++pc) {
+            const unsigned opcode = instruction_opcode(proto.code[pc]);
+            if (opcode == 56 || opcode == 73 || opcode == 74 || opcode == 75 || opcode == 77) {
+                const auto target = jump_target(opcode, pc, proto.code[pc], proto.code.size());
+                if (target < proto.code.size()) leaders[target] = true;
+            }
+            if (is_terminal_opcode(opcode) || is_condition_opcode(opcode)) {
+                if (pc + 1 < proto.code.size()) leaders[pc + 1] = true;
+            }
+        }
+
+        std::vector<CfgBlock> blocks;
+        for (std::size_t start = 0; start < proto.code.size();) {
+            if (!leaders[start]) {
+                ++start;
+                continue;
+            }
+            std::size_t end = start + 1;
+            while (end < proto.code.size() && !leaders[end]) ++end;
+            CfgBlock block;
+            block.id = "b" + std::to_string(blocks.size());
+            block.start = start;
+            block.end = end;
+            for (std::size_t pc = start; pc < end; ++pc) {
+                const unsigned opcode = instruction_opcode(proto.code[pc]);
+                block.instructions.emplace_back(pc, instruction_text(proto.code[pc]));
+                if (opcode == 68) {
+                    const unsigned call_register = instruction_a(proto.code[pc]);
+                    const auto found = register_functions.find(call_register);
+                    if (found != register_functions.end()) {
+                        block.calls.emplace_back(pc, found->second);
+                    } else {
+                        for (std::size_t previous = pc; previous-- > 0;) {
+                            const auto previous_instruction = proto.code[previous];
+                            const unsigned previous_opcode = instruction_opcode(previous_instruction);
+                            if (instruction_a(previous_instruction) != call_register) continue;
+                            if (previous_opcode == 11) {
+                                const unsigned constant_index = instruction_c(previous_instruction);
+                                if (constant_index < proto.constants.size()
+                                    && proto.constants[constant_index].kind == ParsedConstant::Kind::String) {
+                                    const auto separator = proto.constants[constant_index].string.rfind('\x1f');
+                                    if (separator != std::string::npos) {
+                                        std::size_t target_arity = 0;
+                                        const auto tail = std::string_view(proto.constants[constant_index].string).substr(separator + 1);
+                                        std::from_chars(tail.data(), tail.data() + tail.size(), target_arity);
+                                        block.calls.emplace_back(pc, function_id(
+                                            proto.constants[constant_index].string.substr(0, separator), target_arity));
+                                        break;
+                                    }
+                                }
+                            } else if (previous_opcode == 79) {
+                                const unsigned child = instruction_bx(previous_instruction);
+                                if (child + 1 < ids.size()) block.calls.emplace_back(pc, ids[child + 1]);
+                                break;
+                            } else if (previous_opcode == 9) {
+                                const unsigned upvalue = instruction_b(previous_instruction);
+                                if (upvalue < proto.upvalues.size() && proto.upvalues[upvalue].first) {
+                                    const auto source = root_functions.find(proto.upvalues[upvalue].second);
+                                    if (source != root_functions.end()) block.calls.emplace_back(pc, source->second);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            blocks.push_back(std::move(block));
+            start = end;
+        }
+
+        std::vector<CfgEdge> edges;
+        auto add_edge = [&](std::size_t from_pc, std::size_t to_pc, std::string kind, std::string label) {
+            auto block_for_pc = [&](std::size_t pc) -> std::string {
+                for (const auto& block : blocks) if (pc >= block.start && pc < block.end) return block.id;
+                return "exit";
+            };
+            edges.push_back({block_for_pc(from_pc), to_pc >= proto.code.size() ? "exit" : block_for_pc(to_pc),
+                std::move(kind), std::move(label), from_pc, to_pc});
+        };
+
+        for (const auto& block : blocks) {
+            bool terminated = false;
+            for (std::size_t pc = block.start; pc < block.end; ++pc) {
+                const unsigned opcode = instruction_opcode(proto.code[pc]);
+                if (opcode == 56) {
+                    const auto target = jump_target(opcode, pc, proto.code[pc], proto.code.size());
+                    if (pc > block.start && is_condition_opcode(instruction_opcode(proto.code[pc - 1]))) {
+                        add_edge(pc - 1, target, "true", "true");
+                        add_edge(pc - 1, pc + 1, "false", "false");
+                    } else add_edge(pc, target, "jump", "");
+                    terminated = true;
+                    break;
+                }
+                if (opcode == 73 || opcode == 74 || opcode == 75 || opcode == 77) {
+                    const auto target = jump_target(opcode, pc, proto.code[pc], proto.code.size());
+                    add_edge(pc, target, opcode == 73 || opcode == 77 ? "back" : "loop", "");
+                    if (pc + 1 < proto.code.size()) add_edge(pc, pc + 1, "fallthrough", "");
+                    terminated = true;
+                    break;
+                }
+                if (is_return_opcode(opcode)) {
+                    add_edge(pc, proto.code.size(), "return", "");
+                    terminated = true;
+                    break;
+                }
+            }
+            if (!terminated && block.end < proto.code.size()) add_edge(block.end - 1, block.end, "fallthrough", "");
+        }
+
+        output += "\"blocks\":[";
+        for (std::size_t index = 0; index < blocks.size(); ++index) {
+            const auto& block = blocks[index];
+            output += (index ? "," : "");
+            output += "{\"id\":" + json_string(block.id) + ",\"start\":" + std::to_string(block.start);
+            output += ",\"end\":" + std::to_string(block.end) + ",\"synthetic\":false,\"labels\":[],\"instructions\":[";
+            for (std::size_t item = 0; item < block.instructions.size(); ++item) {
+                const auto& [pc, text] = block.instructions[item];
+                output += (item ? "," : "");
+                output += "{\"pc\":" + std::to_string(pc) + ",\"text\":" + json_string(text);
+                const auto call = std::find_if(block.calls.begin(), block.calls.end(),
+                    [&](const auto& value) { return value.first == pc; });
+                if (call != block.calls.end()) {
+                    const auto target = std::find(ids.begin(), ids.end(), call->second);
+                    const std::string target_name = target == ids.end() ? call->second : names[target - ids.begin()];
+                    output += ",\"call\":{\"targetFunction\":" + json_string(call->second);
+                    output += ",\"name\":" + json_string(target_name) + ",\"arity\":0}";
+                }
+                output += "}";
+            }
+            output += "]}";
+        }
+        output += ",{\"id\":\"exit\",\"start\":" + std::to_string(proto.code.size());
+        output += ",\"end\":" + std::to_string(proto.code.size()) + ",\"synthetic\":true,\"labels\":[],\"instructions\":[]}],\"edges\":[";
+        for (std::size_t index = 0; index < edges.size(); ++index) {
+            const auto& edge = edges[index];
+            output += (index ? "," : "");
+            output += "{\"from\":" + json_string(edge.from) + ",\"to\":" + json_string(edge.to);
+            output += ",\"fromPc\":" + std::to_string(edge.from_pc) + ",\"toPc\":" + std::to_string(edge.to_pc);
+            output += ",\"kind\":" + json_string(edge.kind) + ",\"label\":" + json_string(edge.label) + "}";
+        }
+        output += "],\"entryBlock\":\"b0\"}";
+    }
     output += "]}";
     return output;
 }
-}
+
+} // namespace cifa
