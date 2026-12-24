@@ -173,7 +173,6 @@ static ExecuteResult finishRun(CifaBytecode& cifa, StdoutCapture& capture, doubl
     result.compileMs = compileMs;
 
     // 执行编译后的字节码；空入口标签表示从第一个顶层节点开始
-    if (enableProfile) cifa.set_profiling_enabled(true);
     const auto runStart = Clock::now();
     Object obj = cifa.run();
     result.runMs = elapsedMs(runStart);
@@ -265,6 +264,8 @@ ExecuteResult executeWithProfile(const std::string& code) {
     StdoutCapture capture;
     CifaBytecode cifa;
     cifa.set_output_error(false);
+    // 采样需要在编译前开启：诊断运行会关闭指令融合，使 profile PC 与 CFG 一致。
+    cifa.set_profiling_enabled(true);
 
     const auto compileStart = Clock::now();
     const bool compiled = cifa.compile_script(code);
@@ -408,6 +409,7 @@ ExecuteResult executeWithFilesWithProfile(const std::string& code, const std::st
     StdoutCapture capture;
     CifaBytecode cifa;
     cifa.set_output_error(false);
+    cifa.set_profiling_enabled(true);
     cifa.set_include_dirs({"/workspace"});
 
     const auto compileStart = Clock::now();

@@ -65,40 +65,13 @@ struct Object
 {
     friend CalUnit;
     friend Cifa;
-    Object() {}
-
-    Object(double v)
-    {
-        value = v;
-    }
-
-    Object(double v, const std::string& t)
-    {
-        value = v;
-        type1 = t;
-    }
-
-    Object(float v)
-    {
-        value = static_cast<double>(v);
-    }
-
-    Object(float v, const std::string& t)
-    {
-        value = static_cast<double>(v);
-        type1 = t;
-    }
-
-    Object(const std::string& str)
-    {
-        value = std::any(str);
-    }
-
-    Object(const std::string& str, const std::string& t)
-    {
-        value = std::any(str);
-        type1 = t;
-    }
+    Object() = default;
+    Object(double v) : value(v) {}
+    Object(double v, const std::string& t) : value(v), type1(t) {}
+    Object(float v) : value(static_cast<double>(v)) {}
+    Object(float v, const std::string& t) : value(static_cast<double>(v)), type1(t) {}
+    Object(const std::string& str) : value(str) {}
+    Object(const std::string& str, const std::string& t) : value(str), type1(t) {}
 
     template <typename T>
         requires ((std::integral<std::decay_t<T>> || std::floating_point<std::decay_t<T>>)
@@ -127,20 +100,9 @@ struct Object
         value = std::any(v);
     }
 
-    Object(int v)
-    {
-        value = static_cast<std::int64_t>(v);
-    }
-
-    Object(bool v)
-    {
-        value = v;
-    }
-
-    Object(char v)
-    {
-        value = static_cast<std::int64_t>(v);
-    }
+    Object(int v) : value(static_cast<std::int64_t>(v)) {}
+    Object(bool v) : value(v) {}
+    Object(char v) : value(static_cast<std::int64_t>(v)) {}
 
     operator bool() const { return toDouble() != 0; }
 
@@ -183,10 +145,7 @@ struct Object
         return 0;
     }
 
-    float toFloat() const
-    {
-        return static_cast<float>(toDouble());
-    }
+    float toFloat() const { return static_cast<float>(toDouble()); }
 
     double toDouble() const
     {
@@ -507,6 +466,7 @@ protected:
     std::unordered_map<std::string, std::vector<StructField>> compilation_struct_defs;
 
 private:
+    friend class BytecodeVm;
 
     struct ErrorMessage
     {
@@ -730,9 +690,9 @@ private:
 protected:
     bool compile_script_internal(std::string script);
     bool compile_file_internal(const std::string& filename);
+    static bool parse_number_literal(const std::string& text, Object& value);
 
 private:
-    static bool parse_number_literal(const std::string& text, Object& value);
     Object run_compilation_result();
     FunctionOverloads* find_script_function(const std::string& name);
     const std::vector<StructField>* find_struct_definition(const std::string& name) const;
@@ -762,6 +722,7 @@ private:
     Object* find_object_from_inner(ScopeStack& scopes, const std::string& name);
     bool has_return_value() const;
     Object& return_value();
+    bool consume_loop_control();
     void set_control_flow(ControlFlow flow, std::string label = {});
     bool consume_control_flow(ControlFlow flow);
     std::string format_runtime_frame(const CalUnit& c) const;

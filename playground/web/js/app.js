@@ -6,7 +6,7 @@ import { CfgGraphViewer } from './cfg-viewer.js?v=20260923-pi-example';
 
 
 // JS/WASM 必须使用同一缓存版本，修改并重新构建 WASM 后应同步更新此值。
-const CIFA_ASSET_VERSION = '20260923-pi-example';
+const CIFA_ASSET_VERSION = '20261224-bytecode-vm';
 
 /* =========================================================
    SVG Icons (inline)

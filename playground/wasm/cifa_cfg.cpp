@@ -1,12 +1,12 @@
 #include "CifaBytecode.h"
 
 #include <algorithm>
-#include <charconv>
+#include <cstdint>
 #include <cstring>
 #include <format>
-#include <map>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -16,17 +16,29 @@ namespace cifa {
 namespace {
 
 constexpr std::size_t profile_instruction_limit = 2000000;
-const char* const lua_opcode_names[] = {
-    "MOVE", "LOADI", "LOADF", "LOADK", "LOADKX", "LOADFALSE", "LFALSESKIP", "LOADTRUE", "LOADNIL",
-    "GETUPVAL", "SETUPVAL", "GETTABUP", "GETTABLE", "GETI", "GETFIELD",
-    "SETTABUP", "SETTABLE", "SETI", "SETFIELD", "NEWTABLE", "SELF",
-    "ADDI", "ADDK", "SUBK", "MULK", "MODK", "POWK", "DIVK", "IDIVK",
-    "BANDK", "BORK", "BXORK", "SHRI", "SHLI",
-    "ADD", "SUB", "MUL", "MOD", "POW", "DIV", "IDIV", "BAND", "BOR", "BXOR", "SHL", "SHR",
-    "MMBIN", "MMBINI", "MMBINK", "UNM", "BNOT", "NOT", "LEN", "CONCAT", "CLOSE", "TBC", "JMP",
-    "EQ", "LT", "LE", "EQK", "EQI", "LTI", "LEI", "GTI", "GEI", "TEST", "TESTSET",
-    "CALL", "TAILCALL", "RETURN", "RETURN0", "RETURN1", "FORLOOP", "FORPREP",
-    "TFORPREP", "TFORCALL", "TFORLOOP", "SETLIST", "CLOSURE", "VARARG", "VARARGPREP", "EXTRAARG"
+
+// Keep this table in sync with the private register bytecode defined in
+// CifaBytecode.cpp. The chunk snapshot uses these seven-bit opcode values.
+enum Op : unsigned {
+    MOVE, LOADI, LOADK, LOADNIL, GETGLOBAL, SETGLOBAL,
+    GETTABLE, GETI, GETFIELD, SETTABLE, SETI, SETFIELD, NEWTABLE,
+    ADDI, ADDK, SUBK, MULK, MODK, DIVK, IDIVK,
+    ADD, SUB, MUL, MOD, DIV, IDIV, BAND, BOR, BXOR, SHL, SHR,
+    UNM, BNOT, NOT, LEN, CONCAT, JMP,
+    EQ, LT, LE, EQI, LTI, LEI, TEST, CALL, RETURN0, RETURN1, FORLOOP, FORPREP,
+    EXTRAARG, TOINT, TOFLOAT, GETINDEX, APPEND, RESERVE, POPBACK, LOADARRAY, CALLGLOBAL1,
+    DIVREM, FLOORDIV, CALLSCRIPT, LTK, LEK, MULADD, GETVALUE, COPY
+};
+
+const char* const opcode_names[] = {
+    "MOVE", "LOADI", "LOADK", "LOADNIL", "GETGLOBAL", "SETGLOBAL",
+    "GETTABLE", "GETI", "GETFIELD", "SETTABLE", "SETI", "SETFIELD", "NEWTABLE",
+    "ADDI", "ADDK", "SUBK", "MULK", "MODK", "DIVK", "IDIVK",
+    "ADD", "SUB", "MUL", "MOD", "DIV", "IDIV", "BAND", "BOR", "BXOR", "SHL", "SHR",
+    "UNM", "BNOT", "NOT", "LEN", "CONCAT", "JMP",
+    "EQ", "LT", "LE", "EQI", "LTI", "LEI", "TEST", "CALL", "RETURN0", "RETURN1", "FORLOOP", "FORPREP",
+    "EXTRAARG", "TOINT", "TOFLOAT", "GETINDEX", "APPEND", "RESERVE", "POPBACK", "LOADARRAY", "CALLGLOBAL1",
+    "DIVREM", "FLOORDIV", "CALLSCRIPT", "LTK", "LEK", "MULADD", "GETVALUE", "COPY"
 };
 
 void append_json_string(std::string& output, std::string_view value)
@@ -63,22 +75,21 @@ std::string function_id(std::string_view name, std::size_t arity)
     return std::string(name) + "/" + std::to_string(arity);
 }
 
-std::string profile_function_id(std::string_view name, std::size_t arity)
-{
-    return function_id(name, arity);
-}
-
 unsigned instruction_opcode(std::uint32_t instruction) { return instruction & 0x7fu; }
 unsigned instruction_a(std::uint32_t instruction) { return (instruction >> 7) & 0xffu; }
 unsigned instruction_b(std::uint32_t instruction) { return (instruction >> 16) & 0xffu; }
 unsigned instruction_c(std::uint32_t instruction) { return (instruction >> 24) & 0xffu; }
 unsigned instruction_bx(std::uint32_t instruction) { return (instruction >> 15) & 0x1ffffu; }
 unsigned instruction_ax(std::uint32_t instruction) { return instruction >> 7; }
-int instruction_sj(std::uint32_t instruction) { return static_cast<int>(instruction_ax(instruction)) - ((1 << 24) - 1); }
+int instruction_sj(std::uint32_t instruction)
+{
+    return static_cast<int>(instruction_ax(instruction)) - ((1u << 24) - 1u);
+}
 
 std::string opcode_name(unsigned opcode)
 {
-    return opcode < std::size(lua_opcode_names) ? lua_opcode_names[opcode] : "OP" + std::to_string(opcode);
+    if (opcode < sizeof(opcode_names) / sizeof(opcode_names[0])) return opcode_names[opcode];
+    return "OP" + std::to_string(opcode);
 }
 
 std::string instruction_text(std::uint32_t instruction)
@@ -86,40 +97,41 @@ std::string instruction_text(std::uint32_t instruction)
     const unsigned opcode = instruction_opcode(instruction);
     const std::string name = opcode_name(opcode);
     switch (opcode) {
-    case 1: case 2: case 3: case 4: case 79:
+    case LOADI: case LOADK: case GETGLOBAL: case SETGLOBAL: case LOADARRAY: case CALLSCRIPT:
         return std::format("{} A={} Bx={}", name, instruction_a(instruction), instruction_bx(instruction));
-    case 68: case 69: case 76: case 78: case 80:
-        return std::format("{} A={} B={} C={}", name, instruction_a(instruction), instruction_b(instruction), instruction_c(instruction));
-    case 56: case 77:
+    case JMP:
         return std::format("{} sJ={}", name, instruction_sj(instruction));
-    case 82:
+    case EXTRAARG:
         return std::format("{} Ax={}", name, instruction_ax(instruction));
+    case EQI: case LTI: case LEI:
+        return std::format("{} A={} sB={} k={}", name, instruction_a(instruction),
+            static_cast<int>(instruction_b(instruction)) - 127, (instruction >> 15) & 1u);
+    case ADDI:
+        return std::format("{} A={} B={} sC={}", name, instruction_a(instruction),
+            instruction_b(instruction), static_cast<int>(instruction_c(instruction)) - 127);
+    case EQ: case LT: case LE: case TEST:
+        return std::format("{} A={} B={} k={}", name, instruction_a(instruction),
+            instruction_b(instruction), (instruction >> 15) & 1u);
     default:
-        return std::format("{} A={} B={} C={}", name, instruction_a(instruction), instruction_b(instruction), instruction_c(instruction));
+        return std::format("{} A={} B={} C={}", name, instruction_a(instruction),
+            instruction_b(instruction), instruction_c(instruction));
     }
 }
 
 bool is_condition_opcode(unsigned opcode)
 {
-    return (opcode >= 57 && opcode <= 67);
-}
-
-bool is_terminal_opcode(unsigned opcode)
-{
-    return opcode == 56 || opcode == 69 || opcode == 70 || opcode == 71 || opcode == 72;
+    return opcode == EQ || opcode == LT || opcode == LE || opcode == EQI || opcode == LTI
+        || opcode == LEI || opcode == TEST || opcode == LTK || opcode == LEK;
 }
 
 bool is_return_opcode(unsigned opcode)
 {
-    return opcode == 70 || opcode == 71 || opcode == 72;
+    return opcode == RETURN0 || opcode == RETURN1;
 }
 
-std::size_t jump_target(unsigned opcode, std::size_t pc, std::uint32_t instruction, std::size_t size)
+std::size_t jump_target(std::uint32_t instruction, std::size_t pc, std::size_t size)
 {
-    std::ptrdiff_t target = static_cast<std::ptrdiff_t>(pc + 1);
-    if (opcode == 56 || opcode == 77) target += instruction_sj(instruction);
-    else if (opcode == 74 || opcode == 75) target += instruction_bx(instruction);
-    else if (opcode == 73) target -= instruction_bx(instruction);
+    const std::ptrdiff_t target = static_cast<std::ptrdiff_t>(pc + 1) + instruction_sj(instruction);
     if (target < 0) return 0;
     return std::min<std::size_t>(static_cast<std::size_t>(target), size);
 }
@@ -133,11 +145,12 @@ struct ParsedConstant {
 };
 
 struct ParsedProto {
-    unsigned params = 0;
+    std::string debug_name;
     unsigned maxstack = 0;
+    std::string return_type;
+    std::vector<std::string> parameter_types;
     std::vector<std::uint32_t> code;
     std::vector<ParsedConstant> constants;
-    std::vector<std::pair<bool, unsigned>> upvalues;
     std::vector<ParsedProto> children;
 };
 
@@ -147,17 +160,13 @@ public:
 
     bool parse(ParsedProto& root, std::string& error)
     {
-        if (bytes_.size() < 12 || !std::equal(bytes_.begin(), bytes_.begin() + 4, std::string_view("\x1bLua", 4).begin())) {
-            error = "invalid Lua bytecode signature";
+        static constexpr std::uint8_t signature[] = { 0x1b, 'C', 'i', 'f', 'a', 1 };
+        if (bytes_.size() < sizeof(signature)
+            || !std::equal(std::begin(signature), std::end(signature), bytes_.begin())) {
+            error = "invalid Cifa bytecode signature";
             return false;
         }
-        position_ = 12;
-        if (!read_byte() || !read_byte() || !read_byte()) return fail(error, "invalid Lua numeric layout");
-        std::int64_t magic = 0;
-        if (!read_raw(magic) || magic != 0x5678) return fail(error, "invalid Lua endianness marker");
-        double number = 0;
-        if (!read_raw(number)) return fail(error, "invalid Lua number marker");
-        if (!read_byte()) return fail(error, "invalid Lua format marker");
+        position_ = sizeof(signature);
         return read_proto(root, error);
     }
 
@@ -171,19 +180,9 @@ private:
         return false;
     }
 
-    bool require(std::size_t count) const { return count <= bytes_.size() - std::min(position_, bytes_.size()); }
-
-    bool read_byte(std::uint8_t& value)
+    bool require(std::size_t count) const
     {
-        if (!require(1)) return false;
-        value = bytes_[position_++];
-        return true;
-    }
-
-    unsigned read_byte()
-    {
-        std::uint8_t value = 0;
-        return read_byte(value) ? value : 0xffffffffu;
+        return position_ <= bytes_.size() && count <= bytes_.size() - position_;
     }
 
     template <typename T>
@@ -195,104 +194,103 @@ private:
         return true;
     }
 
-    bool read_size(std::size_t& value)
-    {
-        value = 0;
-        unsigned shift = 0;
-        while (true) {
-            std::uint8_t byte = 0;
-            if (!read_byte(byte)) return false;
-            value |= static_cast<std::size_t>(byte & 0x7fu) << shift;
-            if ((byte & 0x80u) == 0) return true;
-            shift += 7;
-            if (shift >= sizeof(std::size_t) * 8) return false;
-        }
-    }
+    bool read_u32(std::uint32_t& value) { return read_raw(value); }
 
     bool read_string(std::string& value)
     {
-        std::size_t size = 0;
-        if (!read_size(size)) return false;
-        if (size == 0) {
-            value.clear();
-            return true;
-        }
-        if (!require(size)) return false;
-        value.assign(reinterpret_cast<const char*>(bytes_.data() + position_), size - 1);
+        std::uint32_t size = 0;
+        if (!read_u32(size) || !require(size)) return false;
+        value.assign(reinterpret_cast<const char*>(bytes_.data() + position_), size);
         position_ += size;
         return true;
     }
 
     bool read_proto(ParsedProto& proto, std::string& error)
     {
-        std::string text;
-        if (!read_string(text)) return fail(error, "truncated Proto source");
-        std::size_t linedefined = 0, lastline = 0, code_size = 0, constant_size = 0, upvalue_size = 0, child_size = 0;
-        std::uint8_t vararg = 0;
-        if (!read_size(linedefined) || !read_size(lastline)) return fail(error, "truncated Proto lines");
-        std::uint8_t params = 0, maxstack = 0;
-        if (!read_byte(params) || !read_byte(vararg) || !read_byte(maxstack)) return fail(error, "truncated Proto frame");
-        proto.params = params;
-        proto.maxstack = maxstack;
-        if (!read_size(code_size) || code_size > 10000000 || !require(code_size * sizeof(std::uint32_t)))
-            return fail(error, "invalid Proto code size");
-        proto.code.resize(code_size);
-        for (auto& instruction : proto.code) if (!read_raw(instruction)) return fail(error, "truncated Proto code");
+        if (!read_string(proto.debug_name)) return fail(error, "truncated Cifa Proto name");
+        if (!read_u32(proto.maxstack)) return fail(error, "truncated Cifa Proto frame");
+        if (!read_string(proto.return_type)) return fail(error, "truncated Cifa Proto return type");
 
-        if (!read_size(constant_size) || constant_size > 10000000) return fail(error, "invalid Proto constant size");
-        proto.constants.reserve(constant_size);
-        for (std::size_t index = 0; index < constant_size; ++index) {
+        std::uint32_t count = 0;
+        if (!read_u32(count) || count > 100000u) return fail(error, "invalid Cifa Proto parameter count");
+        proto.parameter_types.resize(count);
+        for (auto& type : proto.parameter_types)
+            if (!read_string(type)) return fail(error, "truncated Cifa Proto parameter type");
+
+        if (!read_u32(count) || count > 10000000u) return fail(error, "invalid Cifa Proto code size");
+        proto.code.resize(count);
+        for (auto& instruction : proto.code)
+            if (!read_u32(instruction)) return fail(error, "truncated Cifa Proto code");
+
+        if (!read_u32(count) || count > 10000000u) return fail(error, "invalid Cifa Proto constant count");
+        proto.constants.resize(count);
+        for (auto& constant : proto.constants) {
             std::uint8_t kind = 0;
-            if (!read_byte(kind)) return fail(error, "truncated Proto constant");
-            ParsedConstant constant;
-            if (kind == 0x03) {
+            if (!read_raw(kind)) return fail(error, "truncated Cifa Proto constant");
+            switch (kind) {
+            case 0:
                 constant.kind = ParsedConstant::Kind::Integer;
-                if (!read_raw(constant.integer)) return fail(error, "truncated integer constant");
-            } else if (kind == 0x13) {
+                if (!read_raw(constant.integer)) return fail(error, "truncated Cifa integer constant");
+                break;
+            case 1:
                 constant.kind = ParsedConstant::Kind::Number;
-                if (!read_raw(constant.number)) return fail(error, "truncated number constant");
-            } else if (kind == 0x04) {
+                if (!read_raw(constant.number)) return fail(error, "truncated Cifa number constant");
+                break;
+            case 2:
                 constant.kind = ParsedConstant::Kind::String;
-                if (!read_string(constant.string)) return fail(error, "truncated string constant");
-            } else if (kind == 0x01 || kind == 0x11) {
+                if (!read_string(constant.string)) return fail(error, "truncated Cifa string constant");
+                break;
+            case 3: {
                 constant.kind = ParsedConstant::Kind::Boolean;
-                constant.boolean = kind == 0x11;
-            } else return fail(error, "unsupported Proto constant kind");
-            proto.constants.push_back(std::move(constant));
+                std::uint8_t value = 0;
+                if (!read_raw(value)) return fail(error, "truncated Cifa boolean constant");
+                constant.boolean = value != 0;
+                break;
+            }
+            default:
+                return fail(error, "unsupported Cifa constant kind");
+            }
         }
 
-        if (!read_size(upvalue_size) || upvalue_size > 1000000) return fail(error, "invalid Proto upvalue size");
-        for (std::size_t index = 0; index < upvalue_size; ++index) {
-            std::uint8_t instack = 0, slot = 0, kind = 0;
-            if (!read_byte(instack) || !read_byte(slot) || !read_byte(kind)) return fail(error, "truncated Proto upvalue");
-            proto.upvalues.emplace_back(instack != 0, slot);
-        }
-        if (!read_size(child_size) || child_size > 1000000) return fail(error, "invalid Proto child size");
-        proto.children.resize(child_size);
-        for (auto& child : proto.children) if (!read_proto(child, error)) return false;
-
-        std::size_t lineinfo = 0, abslineinfo = 0, locvars = 0, upvalue_names = 0;
-        if (!read_size(lineinfo) || !read_size(abslineinfo) || !read_size(locvars) || !read_size(upvalue_names))
-            return fail(error, "truncated Proto debug tables");
-        for (std::size_t index = 0; index < upvalue_names; ++index) if (!read_string(text)) return fail(error, "truncated Proto upvalue name");
+        if (!read_u32(count) || count > 100000u) return fail(error, "invalid Cifa Proto child count");
+        proto.children.resize(count);
+        for (auto& child : proto.children)
+            if (!read_proto(child, error)) return false;
         return true;
     }
 };
 
 struct CfgEdge {
-    std::string from, to, kind, label;
-    std::size_t from_pc = 0, to_pc = 0;
+    std::string from;
+    std::string to;
+    std::string kind;
+    std::string label;
+    std::size_t from_pc = 0;
+    std::size_t to_pc = 0;
+};
+
+struct CfgCall {
+    std::string target_function;
+    std::string name;
+    std::size_t arity = 0;
 };
 
 struct CfgBlock {
     std::string id;
-    std::size_t start = 0, end = 0;
-    std::vector<std::string> labels;
-    std::vector<std::pair<std::size_t, std::string>> instructions;
-    std::vector<std::pair<std::size_t, std::string>> calls;
+    std::size_t start = 0;
+    std::size_t end = 0;
+    std::vector<std::tuple<std::size_t, std::string, std::string>> instructions; // pc, op, text
+    std::vector<std::pair<std::size_t, CfgCall>> calls;
 };
 
-}
+struct InstructionEdge {
+    std::size_t from = 0;
+    std::size_t to = 0;
+    std::string kind;
+    std::string label;
+};
+
+} // namespace
 
 std::string CifaBytecode::get_profile_json() const
 {
@@ -318,7 +316,7 @@ std::string CifaBytecode::get_profile_json() const
         const auto& key = keys[index];
         const auto& metric = profile_instructions_.at(key);
         const auto separator = key.rfind('#');
-        output += (index ? "," : "") + json_string("x").substr(0, 0);
+        if (index) output += ",";
         output += "{\"key\":" + json_string(key);
         output += ",\"function\":" + json_string(separator == std::string::npos ? key : key.substr(0, separator));
         output += ",\"pc\":" + (separator == std::string::npos ? std::string("0") : key.substr(separator + 1));
@@ -329,7 +327,7 @@ std::string CifaBytecode::get_profile_json() const
     for (std::size_t index = 0; index < keys.size(); ++index) {
         const auto& key = keys[index];
         const auto& metric = profile_functions_.at(key);
-        output += (index ? "," : "");
+        if (index) output += ",";
         output += "{\"id\":" + json_string(key) + ",\"calls\":" + std::to_string(metric.calls);
         output += ",\"instructions\":" + std::to_string(metric.instructions);
         output += ",\"selfNs\":" + std::to_string(metric.self_ns) + ",\"totalNs\":" + std::to_string(metric.total_ns) + "}";
@@ -342,9 +340,10 @@ std::string CifaBytecode::get_profile_json() const
         const auto separator = key.rfind('#');
         const auto arrow = key.find('>', separator == std::string::npos ? 0 : separator + 1);
         const std::string function = separator == std::string::npos ? key : key.substr(0, separator);
-        const std::string from = separator == std::string::npos || arrow == std::string::npos ? "0" : key.substr(separator + 1, arrow - separator - 1);
+        const std::string from = separator == std::string::npos || arrow == std::string::npos
+            ? "0" : key.substr(separator + 1, arrow - separator - 1);
         const std::string to = arrow == std::string::npos ? "0" : key.substr(arrow + 1);
-        output += (index ? "," : "");
+        if (index) output += ",";
         output += "{\"key\":" + json_string(key) + ",\"function\":" + json_string(function);
         output += ",\"fromPc\":" + from + ",\"toPc\":" + to;
         output += ",\"count\":" + std::to_string(metric.count) + ",\"timeNs\":" + std::to_string(metric.time_ns) + "}";
@@ -354,14 +353,16 @@ std::string CifaBytecode::get_profile_json() const
     for (std::size_t index = 0; index < keys.size(); ++index) {
         const auto& key = keys[index];
         const auto& metric = profile_flames_.at(key);
-        output += (index ? "," : "") + std::string("{\"path\":[");
+        if (index) output += ",";
+        output += "{\"path\":[";
         std::size_t start = 0;
         bool first = true;
         while (start <= key.size()) {
             const auto separator = key.find('\x1f', start);
             const auto end = separator == std::string::npos ? key.size() : separator;
-            output += (first ? "" : ",") + json_string(key.substr(start, end - start));
+            if (!first) output += ",";
             first = false;
+            output += json_string(key.substr(start, end - start));
             if (separator == std::string::npos) break;
             start = separator + 1;
         }
@@ -373,155 +374,158 @@ std::string CifaBytecode::get_profile_json() const
 
 std::string CifaBytecode::get_cfg_json() const
 {
-    std::string translation_error;
-    ParsedProto root;
-    ChunkReader reader(chunk_);
-    if (!reader.parse(root, translation_error)) {
-        return "{\"version\":2,\"success\":false,\"translationError\":" + json_string(translation_error)
-            + ",\"errors\":[],\"entry\":\"root\",\"functions\":[]}";
+    const auto serialize_errors = [](const auto& errors) {
+        std::string output = "[";
+        for (std::size_t index = 0; index < errors.size(); ++index) {
+            if (index) output += ",";
+            const auto& error = errors[index];
+            output += "{\"filename\":" + json_string(error.filename);
+            output += ",\"line\":" + std::to_string(error.line);
+            output += ",\"col\":" + std::to_string(error.col);
+            output += ",\"message\":" + json_string(error.message);
+            output += ",\"source\":" + json_string(error.has_source_text ? error.source_text : std::string{}) + "}";
+        }
+        output += "]";
+        return output;
+    };
+
+    if (!valid()) {
+        const auto errors = get_errors();
+        std::string message = get_translation_error();
+        if (message.empty() && !errors.empty()) message = errors.front().message;
+        if (message.empty()) message = "bytecode compilation failed";
+        return "{\"version\":2,\"success\":false,\"translationError\":" + json_string(message)
+            + ",\"errors\":" + serialize_errors(errors)
+            + ",\"entry\":\"root\",\"functions\":[]}";
     }
 
-    std::vector<std::pair<std::string, std::size_t>> catalog;
-    for (const auto& [name, overloads] : functions2)
-        for (const auto& [arity, function] : overloads) catalog.emplace_back(name, arity);
+    ParsedProto root;
+    std::string translation_error;
+    ChunkReader reader(chunk_);
+    if (!reader.parse(root, translation_error)) {
+        if (!get_translation_error().empty()) translation_error = get_translation_error();
+        return "{\"version\":2,\"success\":false,\"translationError\":" + json_string(translation_error)
+            + ",\"errors\":" + serialize_errors(get_errors())
+            + ",\"entry\":\"root\",\"functions\":[]}";
+    }
 
-    std::vector<ParsedProto*> protos{&root};
-    std::vector<std::string> ids{"root"};
-    std::vector<std::string> names{"<main>"};
-    std::vector<std::size_t> arities{0};
-    for (std::size_t index = 0; index < root.children.size(); ++index) {
-        auto& child = root.children[index];
-        std::string name = index < catalog.size() ? catalog[index].first : "function" + std::to_string(index + 1);
-        const std::size_t arity = index < catalog.size() ? catalog[index].second : child.params;
-        protos.push_back(&child);
+    std::vector<const ParsedProto*> protos{&root};
+    for (const auto& child : root.children) protos.push_back(&child);
+
+    std::vector<std::string> ids;
+    std::vector<std::string> names;
+    std::vector<std::size_t> arities;
+    ids.reserve(protos.size());
+    names.reserve(protos.size());
+    arities.reserve(protos.size());
+    ids.push_back("root");
+    names.push_back("<main>");
+    arities.push_back(0);
+    for (std::size_t index = 1; index < protos.size(); ++index) {
+        const ParsedProto& proto = *protos[index];
+        const std::string name = proto.debug_name.empty() ? "function" + std::to_string(index) : proto.debug_name;
+        const std::size_t arity = proto.parameter_types.size();
+        ids.push_back(function_id(name, arity));
         names.push_back(name);
         arities.push_back(arity);
-        ids.push_back(function_id(name, arity));
     }
 
     std::string output = "{\"version\":2,\"success\":";
     output += valid() ? "true" : "false";
     output += ",\"translationError\":" + json_string(get_translation_error());
-    output += ",\"errors\":[";
-    const auto errors = get_errors();
-    for (std::size_t index = 0; index < errors.size(); ++index) {
-        const auto& error = errors[index];
-        output += (index ? "," : "");
-        output += "{\"filename\":" + json_string(error.filename) + ",\"line\":" + std::to_string(error.line);
-        output += ",\"col\":" + std::to_string(error.col) + ",\"message\":" + json_string(error.message);
-        output += ",\"source\":" + json_string(error.has_source_text ? error.source_text : std::string{}) + "}";
-    }
-    output += "],\"entry\":\"root\",\"functions\":[";
-
-    std::unordered_map<unsigned, std::string> root_functions;
+    output += ",\"errors\":" + serialize_errors(get_errors());
+    output += ",\"entry\":\"root\",\"functions\":[";
 
     for (std::size_t function_index = 0; function_index < protos.size(); ++function_index) {
         const ParsedProto& proto = *protos[function_index];
-        output += (function_index ? "," : "");
+        if (function_index) output += ",";
         output += "{\"id\":" + json_string(ids[function_index]) + ",\"name\":" + json_string(names[function_index]);
-        output += ",\"arity\":" + std::to_string(arities[function_index]) + ",\"returnType\":\"\",\"parameters\":[";
-        for (std::size_t parameter = 0; parameter < proto.params; ++parameter)
-            output += (parameter ? "," : "") + json_string("arg" + std::to_string(parameter + 1));
+        output += ",\"arity\":" + std::to_string(arities[function_index]);
+        output += ",\"returnType\":" + json_string(proto.return_type);
+        output += ",\"parameters\":[";
+        for (std::size_t parameter = 0; parameter < proto.parameter_types.size(); ++parameter) {
+            if (parameter) output += ",";
+            const std::string& type = proto.parameter_types[parameter];
+            output += json_string(type.empty() ? "arg" + std::to_string(parameter + 1)
+                                               : type + " arg" + std::to_string(parameter + 1));
+        }
         output += "],\"root\":" + std::string(function_index == 0 ? "true" : "false");
         output += ",\"source\":{\"file\":\"\",\"line\":0,\"col\":0,\"text\":\"\",\"node\":\"\"},";
 
-        std::unordered_map<unsigned, std::string> register_functions = function_index == 0
-            ? std::unordered_map<unsigned, std::string>{} : root_functions;
-        for (std::size_t pc = 0; pc < proto.code.size(); ++pc) {
-            const auto instruction = proto.code[pc];
-            const unsigned opcode = instruction_opcode(instruction);
-            if (opcode == 79) {
-                const unsigned child = instruction_bx(instruction);
-                if (child + 1 < ids.size()) register_functions[instruction_a(instruction)] = ids[child + 1];
-            } else if (opcode == 9) {
-                const unsigned upvalue = instruction_b(proto.code[pc]);
-                if (upvalue < proto.upvalues.size() && proto.upvalues[upvalue].first) {
-                    const unsigned source_register = proto.upvalues[upvalue].second;
-                    const auto source = root_functions.find(source_register);
-                    if (source != root_functions.end()) register_functions[instruction_a(proto.code[pc])] = source->second;
-                }
-            } else if (opcode == 11) {
-                const unsigned constant = instruction_c(instruction);
-                if (constant < proto.constants.size() && proto.constants[constant].kind == ParsedConstant::Kind::String) {
-                    const std::string& key = proto.constants[constant].string;
-                    const auto separator = key.rfind('\x1f');
-                    if (separator != std::string::npos) {
-                        std::size_t arity = 0;
-                        const auto tail = std::string_view(key).substr(separator + 1);
-                        std::from_chars(tail.data(), tail.data() + tail.size(), arity);
-                        register_functions[instruction_a(instruction)] = function_id(key.substr(0, separator), arity);
-                    }
-                }
+        const std::size_t code_size = proto.code.size();
+        std::vector<bool> paired_jump(code_size, false);
+        for (std::size_t pc = 0; pc + 1 < code_size; ++pc) {
+            const unsigned opcode = instruction_opcode(proto.code[pc]);
+            if ((is_condition_opcode(opcode) || opcode == FORPREP || opcode == FORLOOP)
+                && instruction_opcode(proto.code[pc + 1]) == JMP) {
+                paired_jump[pc + 1] = true;
             }
         }
 
-        if (function_index == 0) root_functions = register_functions;
+        std::vector<InstructionEdge> instruction_edges;
+        auto add_instruction_edge = [&](std::size_t from, std::size_t to, std::string kind, std::string label) {
+            instruction_edges.push_back({from, to, std::move(kind), std::move(label)});
+        };
 
-        std::vector<bool> leaders(proto.code.size(), false);
-        if (!proto.code.empty()) leaders[0] = true;
-        for (std::size_t pc = 0; pc < proto.code.size(); ++pc) {
-            const unsigned opcode = instruction_opcode(proto.code[pc]);
-            if (opcode == 56 || opcode == 73 || opcode == 74 || opcode == 75 || opcode == 77) {
-                const auto target = jump_target(opcode, pc, proto.code[pc], proto.code.size());
-                if (target < proto.code.size()) leaders[target] = true;
+        for (std::size_t pc = 0; pc < code_size; ++pc) {
+            const std::uint32_t instruction = proto.code[pc];
+            const unsigned opcode = instruction_opcode(instruction);
+            const bool has_paired_jump = pc + 1 < code_size && paired_jump[pc + 1];
+            if (is_condition_opcode(opcode) && has_paired_jump) {
+                add_instruction_edge(pc, pc + 2, "true", "true");
+                add_instruction_edge(pc, jump_target(proto.code[pc + 1], pc + 1, code_size), "false", "false");
+            } else if (opcode == FORPREP && has_paired_jump) {
+                add_instruction_edge(pc, pc + 2, "true", "enter");
+                add_instruction_edge(pc, jump_target(proto.code[pc + 1], pc + 1, code_size), "false", "exit");
+            } else if (opcode == FORLOOP && has_paired_jump) {
+                const auto back_target = jump_target(proto.code[pc + 1], pc + 1, code_size);
+                add_instruction_edge(pc, back_target, back_target <= pc ? "back" : "loop", "");
+                add_instruction_edge(pc, pc + 2, "false", "exit");
+            } else if (opcode == JMP && !paired_jump[pc]) {
+                const auto target = jump_target(instruction, pc, code_size);
+                add_instruction_edge(pc, target, target <= pc ? "back" : "jump", "");
+            } else if (is_return_opcode(opcode)) {
+                add_instruction_edge(pc, code_size, "return", "");
+            } else if (paired_jump[pc]) {
+                // The JMP paired with a condition/loop instruction is consumed by it.
+            } else if (pc + 1 < code_size) {
+                add_instruction_edge(pc, pc + 1, "fallthrough", "");
             }
-            if (is_terminal_opcode(opcode) || is_condition_opcode(opcode)) {
-                if (pc + 1 < proto.code.size()) leaders[pc + 1] = true;
+        }
+
+        std::vector<bool> leaders(code_size, false);
+        if (code_size > 0) leaders[0] = true;
+        for (const auto& edge : instruction_edges)
+            if (edge.kind != "fallthrough" && edge.to < code_size) leaders[edge.to] = true;
+        for (std::size_t pc = 0; pc < code_size; ++pc) {
+            const unsigned opcode = instruction_opcode(proto.code[pc]);
+            if (paired_jump[pc]) continue;
+            const bool paired_branch = (is_condition_opcode(opcode) || opcode == FORPREP || opcode == FORLOOP)
+                && pc + 1 < code_size && instruction_opcode(proto.code[pc + 1]) == JMP;
+            if (paired_branch) {
+                if (pc + 2 < code_size) leaders[pc + 2] = true;
+            } else if (opcode == JMP || is_return_opcode(opcode)) {
+                if (pc + 1 < code_size) leaders[pc + 1] = true;
             }
         }
 
         std::vector<CfgBlock> blocks;
-        for (std::size_t start = 0; start < proto.code.size();) {
-            if (!leaders[start]) {
-                ++start;
-                continue;
-            }
+        for (std::size_t start = 0; start < code_size;) {
+            if (!leaders[start]) { ++start; continue; }
             std::size_t end = start + 1;
-            while (end < proto.code.size() && !leaders[end]) ++end;
+            while (end < code_size && !leaders[end]) ++end;
             CfgBlock block;
             block.id = "b" + std::to_string(blocks.size());
             block.start = start;
             block.end = end;
             for (std::size_t pc = start; pc < end; ++pc) {
-                const unsigned opcode = instruction_opcode(proto.code[pc]);
-                block.instructions.emplace_back(pc, instruction_text(proto.code[pc]));
-                if (opcode == 68) {
-                    const unsigned call_register = instruction_a(proto.code[pc]);
-                    const auto found = register_functions.find(call_register);
-                    if (found != register_functions.end()) {
-                        block.calls.emplace_back(pc, found->second);
-                    } else {
-                        for (std::size_t previous = pc; previous-- > 0;) {
-                            const auto previous_instruction = proto.code[previous];
-                            const unsigned previous_opcode = instruction_opcode(previous_instruction);
-                            if (instruction_a(previous_instruction) != call_register) continue;
-                            if (previous_opcode == 11) {
-                                const unsigned constant_index = instruction_c(previous_instruction);
-                                if (constant_index < proto.constants.size()
-                                    && proto.constants[constant_index].kind == ParsedConstant::Kind::String) {
-                                    const auto separator = proto.constants[constant_index].string.rfind('\x1f');
-                                    if (separator != std::string::npos) {
-                                        std::size_t target_arity = 0;
-                                        const auto tail = std::string_view(proto.constants[constant_index].string).substr(separator + 1);
-                                        std::from_chars(tail.data(), tail.data() + tail.size(), target_arity);
-                                        block.calls.emplace_back(pc, function_id(
-                                            proto.constants[constant_index].string.substr(0, separator), target_arity));
-                                        break;
-                                    }
-                                }
-                            } else if (previous_opcode == 79) {
-                                const unsigned child = instruction_bx(previous_instruction);
-                                if (child + 1 < ids.size()) block.calls.emplace_back(pc, ids[child + 1]);
-                                break;
-                            } else if (previous_opcode == 9) {
-                                const unsigned upvalue = instruction_b(previous_instruction);
-                                if (upvalue < proto.upvalues.size() && proto.upvalues[upvalue].first) {
-                                    const auto source = root_functions.find(proto.upvalues[upvalue].second);
-                                    if (source != root_functions.end()) block.calls.emplace_back(pc, source->second);
-                                }
-                                break;
-                            }
-                        }
+                const std::uint32_t instruction = proto.code[pc];
+                block.instructions.emplace_back(pc, opcode_name(instruction_opcode(instruction)),
+                    instruction_text(instruction));
+                if (instruction_opcode(instruction) == CALLSCRIPT) {
+                    const unsigned child = instruction_bx(instruction);
+                    if (child < root.children.size() && child + 1 < ids.size()) {
+                        block.calls.emplace_back(pc, CfgCall{ids[child + 1], names[child + 1], arities[child + 1]});
                     }
                 }
             }
@@ -529,78 +533,62 @@ std::string CifaBytecode::get_cfg_json() const
             start = end;
         }
 
-        std::vector<CfgEdge> edges;
-        auto add_edge = [&](std::size_t from_pc, std::size_t to_pc, std::string kind, std::string label) {
-            auto block_for_pc = [&](std::size_t pc) -> std::string {
-                for (const auto& block : blocks) if (pc >= block.start && pc < block.end) return block.id;
-                return "exit";
-            };
-            edges.push_back({block_for_pc(from_pc), to_pc >= proto.code.size() ? "exit" : block_for_pc(to_pc),
-                std::move(kind), std::move(label), from_pc, to_pc});
+        auto block_for_pc = [&blocks](std::size_t pc) -> std::string {
+            for (const auto& block : blocks)
+                if (pc >= block.start && pc < block.end) return block.id;
+            return "exit";
         };
 
-        for (const auto& block : blocks) {
-            bool terminated = false;
-            for (std::size_t pc = block.start; pc < block.end; ++pc) {
-                const unsigned opcode = instruction_opcode(proto.code[pc]);
-                if (opcode == 56) {
-                    const auto target = jump_target(opcode, pc, proto.code[pc], proto.code.size());
-                    if (pc > block.start && is_condition_opcode(instruction_opcode(proto.code[pc - 1]))) {
-                        add_edge(pc - 1, target, "true", "true");
-                        add_edge(pc - 1, pc + 1, "false", "false");
-                    } else add_edge(pc, target, "jump", "");
-                    terminated = true;
-                    break;
-                }
-                if (opcode == 73 || opcode == 74 || opcode == 75 || opcode == 77) {
-                    const auto target = jump_target(opcode, pc, proto.code[pc], proto.code.size());
-                    add_edge(pc, target, opcode == 73 || opcode == 77 ? "back" : "loop", "");
-                    if (pc + 1 < proto.code.size()) add_edge(pc, pc + 1, "fallthrough", "");
-                    terminated = true;
-                    break;
-                }
-                if (is_return_opcode(opcode)) {
-                    add_edge(pc, proto.code.size(), "return", "");
-                    terminated = true;
-                    break;
-                }
-            }
-            if (!terminated && block.end < proto.code.size()) add_edge(block.end - 1, block.end, "fallthrough", "");
+        std::vector<CfgEdge> edges;
+        std::unordered_set<std::string> seen_edges;
+        for (const auto& edge : instruction_edges) {
+            const std::string from = block_for_pc(edge.from);
+            const std::string to = edge.to >= code_size ? "exit" : block_for_pc(edge.to);
+            if (from == "exit" || from == to) continue;
+            const std::string key = from + ">" + to + "#" + std::to_string(edge.from) + ">"
+                + std::to_string(edge.to) + "#" + edge.kind;
+            if (!seen_edges.insert(key).second) continue;
+            edges.push_back({from, to, edge.kind, edge.label, edge.from, edge.to});
         }
 
         output += "\"blocks\":[";
         for (std::size_t index = 0; index < blocks.size(); ++index) {
             const auto& block = blocks[index];
-            output += (index ? "," : "");
+            if (index) output += ",";
             output += "{\"id\":" + json_string(block.id) + ",\"start\":" + std::to_string(block.start);
-            output += ",\"end\":" + std::to_string(block.end) + ",\"synthetic\":false,\"labels\":[],\"instructions\":[";
+            output += ",\"end\":" + std::to_string(block.end);
+            output += ",\"synthetic\":false,\"labels\":[],\"instructions\":[";
             for (std::size_t item = 0; item < block.instructions.size(); ++item) {
-                const auto& [pc, text] = block.instructions[item];
-                output += (item ? "," : "");
-                output += "{\"pc\":" + std::to_string(pc) + ",\"text\":" + json_string(text);
+                if (item) output += ",";
+                const auto& [pc, op, text] = block.instructions[item];
+                output += "{\"pc\":" + std::to_string(pc) + ",\"op\":" + json_string(op);
+                output += ",\"text\":" + json_string(text);
+                output += ",\"source\":{\"file\":\"\",\"line\":0,\"col\":0,\"text\":\"\",\"node\":\"\"}";
                 const auto call = std::find_if(block.calls.begin(), block.calls.end(),
                     [&](const auto& value) { return value.first == pc; });
                 if (call != block.calls.end()) {
-                    const auto target = std::find(ids.begin(), ids.end(), call->second);
-                    const std::string target_name = target == ids.end() ? call->second : names[target - ids.begin()];
-                    output += ",\"call\":{\"targetFunction\":" + json_string(call->second);
-                    output += ",\"name\":" + json_string(target_name) + ",\"arity\":0}";
+                    output += ",\"call\":{\"targetFunction\":" + json_string(call->second.target_function);
+                    output += ",\"name\":" + json_string(call->second.name);
+                    output += ",\"arity\":" + std::to_string(call->second.arity) + "}";
                 }
                 output += "}";
             }
             output += "]}";
         }
-        output += ",{\"id\":\"exit\",\"start\":" + std::to_string(proto.code.size());
-        output += ",\"end\":" + std::to_string(proto.code.size()) + ",\"synthetic\":true,\"labels\":[],\"instructions\":[]}],\"edges\":[";
+        if (!blocks.empty()) output += ",";
+        output += "{\"id\":\"exit\",\"start\":" + std::to_string(code_size)
+            + ",\"end\":" + std::to_string(code_size)
+            + ",\"synthetic\":true,\"labels\":[],\"instructions\":[]}],\"edges\":[";
         for (std::size_t index = 0; index < edges.size(); ++index) {
             const auto& edge = edges[index];
-            output += (index ? "," : "");
+            if (index) output += ",";
             output += "{\"from\":" + json_string(edge.from) + ",\"to\":" + json_string(edge.to);
             output += ",\"fromPc\":" + std::to_string(edge.from_pc) + ",\"toPc\":" + std::to_string(edge.to_pc);
             output += ",\"kind\":" + json_string(edge.kind) + ",\"label\":" + json_string(edge.label) + "}";
         }
-        output += "],\"entryBlock\":\"b0\"}";
+        output += "],\"entryBlock\":" + json_string(blocks.empty() ? "" : blocks.front().id) + "}";
     }
+
     output += "]}";
     return output;
 }

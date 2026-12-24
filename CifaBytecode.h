@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <typeinfo>
 #include <unordered_map>
 #include <vector>
 
@@ -13,11 +14,11 @@ namespace cifa {
 struct Proto;
 struct Program;
 
-// Compiles Cifa's checked AST directly to a Lua 5.4 binary chunk and executes
-// it using Lua's register VM.
+// Compiles Cifa's checked AST to private register bytecode. The interpreter
+// executes the linked program directly, without a JIT or Lua dependency.
 class CifaBytecode : public Cifa {
 public:
-    CifaBytecode() = default;
+    CifaBytecode();
     ~CifaBytecode() = default;
 
     CifaBytecode(const CifaBytecode&) = delete;
@@ -39,10 +40,11 @@ public:
     void reset_profile();
     bool has_runtime_error() const { return !runtime_error_.empty(); }
     bool is_exit_requested() const { return Cifa::is_exit_requested(); }
+    // Diagnostic snapshot of the compiler output, before runtime linking.
     const std::vector<std::uint8_t>& emitted_chunk() const { return chunk_; }
 
 private:
-    friend class LuaVm;
+    friend class BytecodeVm;
     class FunctionCompiler;
 
     struct ProfileMetric
@@ -65,12 +67,19 @@ private:
 
     void profile_lua_tick(const std::string& function_id, std::size_t pc,
         std::vector<std::string> stack, std::uint64_t now_ns);
+    void profile_lua_record(std::uint64_t now_ns, const std::string* next_function = nullptr,
+        std::size_t next_pc = 0, const std::vector<std::string>* next_stack = nullptr);
     void profile_lua_finish(std::uint64_t now_ns);
 
     bool emit_chunk();
     Object execute_chunk();
-    std::shared_ptr<Proto> compile_lua_program(std::vector<std::uint8_t>& chunk, std::string& error) const;
+    std::shared_ptr<Proto> compile_program(std::vector<std::uint8_t>& chunk, std::string& error) const;
 
+    const std::type_info& builtin_floor_;
+    const std::type_info& builtin_format_;
+    const std::type_info& builtin_size_;
+    const std::type_info& builtin_type_;
+    const std::type_info& builtin_to_string_;
     std::string translation_error_;
     std::string runtime_error_;
     std::vector<std::uint8_t> chunk_;
